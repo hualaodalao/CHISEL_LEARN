@@ -1,6 +1,6 @@
 # WorkerBee 硬件规格
 
-文档版本：`v6.1.0`
+文档版本：`v6.2.0`
 
 修订日期：`2026-11-25`
 
@@ -22,6 +22,7 @@
 
 | 版本号 | 日期 | 修改内容 | 相关 Feature ID |
 |---|---|---|---|
+| v6.2.0 | 2026-11-27 | 兼容新增：顶层新增 APB3（AMBA3 APB）32-bit slave 早期调试访问口 `apb`（12-bit PADDR=索引<<2，无 PSTRB/PPROT，同时钟域无 CDC），与 Queen cmd 共享 shadow/live 寄存器 bank。workerbee 本地新增 Apb3 bundle（utils 无 APB3，不改公共库）；regIf.cmd 前插 Queen 优先仲裁器，APB ACCESS 相转 lane0 单条 native beat：写 0xFFC=RUN（swTag=PWDATA）、其余写=WRITE1、读=READ，不支持 WRITE2；Queen 持续有效时 APB 拉低 PREADY 等待，被授权且接受当拍 PREADY=1 完成；非对齐/非法写读统一 PSLVERR（采 regIf wrErr/resp.err，非对齐强制报错）；执行期可读写 shadow。新增第 6.11 节与 WB-F029。裁定 R-A 本地 Apb3/R-B Queen 优先/R-C WRITE1+READ+RUN/R-D 统一 PSLVERR/R-E 执行期可读写。全量回归 24 套件 269 例通过；数据通路计算子模块 RTL 零 diff，仅顶层新增 APB 桥/仲裁与 apb 端口 | WB-F029（新增）；WB-F021（共享 bank/仲裁）；6.11（新增）、8 |
 | v6.1.0 | 2026-11-25 | 兼容新增（对齐 Queen 通用 DSA 契约 §5.3/§5.5/§13.5/§13.10.5，Phase 2）：顶层新增 `deviceIdle` 强 idle 输出（纯组合电平：命令空 ∧ 无执行 ∧ 无在途内存事务 ∧ 无未回传 completion，覆盖 executor busy/osActive、inFlight、A/B/C 与 scaleA/scaleB/scaleC DMA busy、A/B/C/scaleB 工作 FIFO occupancy、bias 取数 FSM 与共享 ScaleA 物理口在途计数 biasPortBusy）；新增 `flushReq/flushAck` 四相恢复握手（req↑→置 flushing 并 block 新 RUN→等当前工作自然结束至 deviceIdle→ack↑→req↓→ack↓）。`startReady` 由 `!inFlight` 改为 `!inFlight && !flushing`。裁定边界：flush 不复位 RegIf、不抑制 completion（等待自然结束期间 done/configError 照常回传）、不做安全 abort、不触碰内部数据流。新增第 6.10 节与 WB-F028；第 14.2 节移除原 Phase 2 待办项。全量回归 23 套件 261 例通过；数据通路计算子模块 RTL 逐字节零 diff，DmaRdOnly 仅引出既有 state 的 io_busy 观测口，顶层为 deviceIdle/flush 集成层 | WB-F028（新增）；WB-F021、WB-F022（startReady 门控）；6.8、6.10（新增）、14.2 |
 | v6.0.0 | 2026-11-25 | 不兼容端口变更（对齐 Queen 通用 DSA 契约，queenHarewareInterface.md §13/§14）：`cmd` 改为单 ready 并行 native beat `Flipped(Decoupled(Vec(4, Valid(QueenNativeCmd))))`，写 beat 恒可收、RUN 取 startReady、READ 取 resp.ready，RUN/READ 必须独占 beat；命令 payload 改用 QueenNativeCmd（op=WRITE1/WRITE2/READ/RUN，swTag 32-bit，无 pc）；`resp` 改为 `Decoupled(QueenDsaRegResp{data,err})`，只承载 QRD 读数据且与被接受读同拍，无 laneId、写不产生响应；新增 per-lane 写错误脉冲 `wrErr` 与完成流 `completion: Valid(QueenDsaCompletion)`——done/configError 不再置 IRQ，由 completion 携带 error/code/swTag/hwSignal（error=1 ⟹ hwSignal 全 0）；删除手写 WorkerBeeRegIf 类，直接例化 QueenDsaRegIf(12,2,8) 加纯组合译码层；删除 `cfgCredit` 端口（内部 startReady=!inFlight）；地址重映射：status 0x40、errorCode 0x41（替代旧 0x45），中断改 IntrRFMS4（0x60/0x64/0x68/0x6C），hwSignal 0x80/0x81、traceTag 0xA0，旧 IRQ 0x41–0x45、IRQ_CLEAR 0x44 与 WRITE_CONFLICT bit10 全部废除；中断源改为 8 位 DMA/总线错误 `intrSrc=dmaErrors(8)`（对原计划 intrWidth=1 的有意偏离，依据 §13.4 保留 DMA 错误 IRQ 覆盖）；普通配置写跨 lane 同址 last-wins，W1C/W1S 跨 lane 合并。CONTROL 位布局、数值、DMA、perf 与 errCode 判据/优先级契约不变；deviceIdle 强 idle 与 flush 四相握手留待 Phase 2。全量回归 22 套件 255 例通过，数据通路 RTL 零 diff | WB-F021、WB-F022、WB-F023；WB-F025/WB-D002（tracing 元数据）、WB-P006（口径）；4.2、5.1.5、6、8、9.1–9.2、10.4–10.5、11、13、14 |
 | v5.1.0 | 2026-11-20 | 细化 FP/MX 默认归约实现：默认归约器由窄化多操作数加法器改为三槽 lazy-40 `{C,S1,S2}`（`W=19` 窗口），MXFP4 四元素块和改由块内整数前端直接从 nibble 精确计算（单积 ≤144、块和 ≤576，11-bit 带符号，不经 fp32 乘积域），五槽 `{C,L0,L1,L2,L3}` 串行基线退为显式关闭窄化时的逐位参考、不属于默认交付；明确三段精度契约（J1 窗口无损逐位精确 / J2 相对误差 ≤`2^-18` / J3 宽幅相消绝对界兜底）及窗口参数契约（`W∈[8,28]` 默认 19、BF16 需 `W≥16`、`cEffW≥40`、J2 相对界 `2^-(W-1)`，编译期 require 强制）；新增 MXFP4 块级边界语义（underflow `e2+scale<2` 元素冲刷保号零、tiny-scale `scaleA+scaleB<121` 整块冲刷真零、块溢出 `scaleA+scaleB−120>254` 饱和到有限 ≈fp32max、非 Inf 非 sticky）；声明 MXFP8/BF16 三槽与五槽掩零逐位等价，MXFP4 单拍数值相等但 lazy 切分不同 ⟹ 多拍累加可能分叉（仍受精度契约约束）。既有非逐位归约契约、格式集、寄存器映射与端口位宽不变 | WB-F005、WB-F006、WB-F007、WB-F009、WB-F011、WB-F026；5.2.5、5.2.6 |
@@ -135,6 +136,7 @@ v4.0.0 起 Feature ID 前缀由 `HIVE-` 改为 `WB-`，`HIVE-Xnnn` 与 `WB-Xnnn`
 | WB-F026 | BF16 计算 | 已实现 | 专用窄乘法器，不复用 MX remap；每 lane 单元素；输入与乘积下溢冲刷为零、上溢饱和为最大有限值；WS 两种 B 装载模式均合法，OS-M1 要求 mode1；不得与非 BF16 格式混配；可作为 C 输出格式 | 5.2.4、7.1–7.2、10.2 |
 | WB-F027 | OS-M1 单行输出驻留 | 已实现 | CONTROL[31] 显式使能，仅 M=1/loadWMode=1；首行 T 个 PE 本地累加，A/ScaleA 右传，B/ScaleB 升序送入每列双槽窗口；Run/Tail 按真实消费推进，全 K 后自然列序提交一次，沿用 epilogue 和完整 Nprog 写回 | 4.1–4.2、5.1.6、5.2.9、5.4.5、7.5–7.7、8.5、10.2 |
 | WB-F028 | 强 idle 与 flush 恢复握手 | 已实现 | `deviceIdle` 纯组合强 idle 电平（命令空 ∧ 无执行 ∧ 无在途内存 ∧ 无未回传 completion，覆盖 A/B/C/scale DMA busy、工作 FIFO occupancy、bias 取数与共享 ScaleA 口在途计数）；`flushReq/flushAck` 四相恢复（req↑→block 新 RUN→等自然结束至 deviceIdle→ack↑→req↓→ack↓）；不复位 RegIf、不抑制 completion、不做安全 abort | 6.8、6.10、14.2 |
+| WB-F029 | APB3 早期调试访问口 | 已实现 | AMBA3 APB 32-bit slave（12-bit PADDR=索引<<2，无 PSTRB/PPROT），与 Queen cmd 共享 shadow/live bank；Queen 优先仲裁、APB 用 PREADY 等待；写 0xFFC=RUN（swTag=PWDATA）、其余写=WRITE1、读=READ，不支持 WRITE2；非对齐/非法写读统一 PSLVERR；执行期可读写 shadow；同时钟域无 CDC | 6.11、8 |
 
 ### 3.3 性能清单
 
@@ -869,6 +871,40 @@ DMA `busy=state≠sIDLE`，其 FSM 回 IDLE 前已 drain 在途计数，故 `!bu
 - flush **不抑制 completion**：等待自然结束期间 done/configError 照常经 completion 回传，Queen 侧丢弃迟到/旧上下文项；
 - flush **不做 abort**：不终止正在执行的任务、不撤销在途内存事务，只 block 新 RUN 并等自然排空；
 - `deviceIdle` 与 flush 不扩展计算/DMA 能力，不引入任务排队或第三组配置缓冲。
+
+### 6.11 APB3 早期调试访问口（apb）
+
+`apb` 为 AMBA3 APB（APB3）32-bit **slave** 端口（`Flipped(Apb3)`），供外部在早期调试阶段经 APB 读写寄存器。与 Queen 单 ready native beat 命令口**共享同一套 shadow/live 寄存器 bank 与执行上下文**，不是第二套配置或第二个任务上下文。同时钟域，无 CDC。
+
+信号（master 视角，slave 端方向相反）：`PADDR:UInt(12.W)`、`PSEL:Bool`、`PENABLE:Bool`、`PREADY:Bool`、`PWRITE:Bool`、`PWDATA:UInt(32.W)`、`PRDATA:UInt(32.W)`、`PSLVERR:Bool`。APB3 无 `PSTRB`/`PPROT`，全字写。
+
+**地址映射**：字节地址 = 寄存器索引<<2，索引 = `PADDR(11,2)`（10-bit），与第 8 章寄存器映射一致（配置 0x00–0x0B、status 0x40、errorCode 0x41、IntrRFMS4 0x60/0x64/0x68/0x6C、hwSignal 0x80/0x81、traceTag 0xA0）。
+
+**操作编码**（裁定 R-C）：
+
+| APB 访问 | 等效 native op | 说明 |
+|---|---|---|
+| 写 `0xFFC`（索引 0x3FF，保留 RUN 别名） | RUN | `swTag=PWDATA`，把 shadow 整组 dump 进 live 并启动；受 `startReady` 门控 |
+| 写其它合法地址 | WRITE1 | `reg0Addr=索引`、`data0=PWDATA`；不支持 WRITE2 配对写 |
+| 读合法地址 | READ | `PRDATA` 取同拍读数据 |
+
+**仲裁与时序**（裁定 R-B Queen 优先）：
+
+- APB 的 ACCESS 相（`PSEL && PENABLE`）转成 lane0 单条 native beat，与 Queen `cmd` 经仲裁器共享 regIf 单 ready；`cmd.valid` 时选 Queen，否则选 APB。
+- Queen 持续有效时 APB 拉低 `PREADY` 等待（ACCESS 相保持，`PADDR/PWDATA` 由 APB 协议保证稳定）；Queen 释放后 APB 获授权。
+- 因 regIf 接受与读响应均同拍组合，APB 被授权且被接受当拍 `PREADY=1` 完成：WRITE1 恒可收；READ 取 `PRDATA=resp.data`；RUN 在 `startReady=0` 时 `PREADY=0` 等待。
+- SETUP 相（`PSEL && !PENABLE`）与空闲 `PREADY=0`。
+
+**错误语义**（裁定 R-D 统一 PSLVERR）：
+
+- 非字对齐（`PADDR(1,0)!=0`）：不产生寄存器访问，`PREADY=1`、`PSLVERR=1`、读 `PRDATA=0`；
+- 非法写（只读寄存器/保留索引/越界）：采 regIf `wrErr(0)` → `PSLVERR=1`，不更新寄存器；
+- 非法读：采 regIf `resp.err` → `PSLVERR=1`、`PRDATA=0`；
+- RUN 无错误响应（`PSLVERR=0`），是否启动由 `startReady` 决定。
+
+**执行期可用性**（裁定 R-E）：与 Queen 口一致，执行期 APB 可读写 shadow 组（写不受 `inFlight` 门控），正在执行的 live 组不受影响；RUN 仍受 `startReady` 门控。
+
+边界：APB 口是调试辅助，不扩展计算/DMA 能力，不引入第二执行上下文、不支持 WRITE2、不做跨时钟域。`io.resp`/`io.wrErr` 只反映 Queen 口被授权的事务；APB 被授权时 `io.resp.valid=0`、`io.wrErr=0`，APB 结果经 `PRDATA/PSLVERR` 返回。
 
 ## 7. 数据表示规范
 
