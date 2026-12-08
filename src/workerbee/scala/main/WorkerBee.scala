@@ -28,6 +28,8 @@ class WorkerBee(cfg: WorkerBeeConfig) extends Module {
     val deviceIdle = Output(Bool())
     val flushReq = Input(Bool())
     val flushAck = Output(Bool())
+    // APB3 32-bit 早期调试访问口（slave）：与 Queen cmd 共享寄存器 bank，Queen 优先仲裁。
+    val apb = Flipped(new Apb3())
     // 性能观测信号组（纯组合电平、无内部计数；外部 PMU 按拍采样，语义见 WorkerBeePerf）
     val perf = Output(new WorkerBeePerf)
   })
@@ -37,9 +39,44 @@ class WorkerBee(cfg: WorkerBeeConfig) extends Module {
   //   12 槽配置(0x00–0x0B) + 2 槽状态(0x40 status/0x41 errorCode) + 8 位中断源(DMA/总线错误)。
   val regIf = Module(new QueenDsaRegIf(QueenDsaRegIfConfig(
     numCfgRegs = 12, numStatusRegs = 2, intrWidth = 8, qcfg = qcfg)))
-  regIf.io.cmd <> io.cmd
-  io.resp <> regIf.io.resp
-  io.wrErr := regIf.io.wrErr
+  // APB3 调试桥 + Queen 优先仲裁：APB ACCESS 相转 lane0 单条 native beat，与 Queen cmd 共享单 ready。
+  //   写 0xFFC（索引 0x3FF）= RUN（swTag=PWDATA），其余写 = WRITE1，读 = READ；WRITE2 不支持。
+  private val ApbRunAddr = 0xFFC.U(12.W)
+  private val apbReq = io.apb.PSEL && io.apb.PENABLE
+  private val apbAligned = io.apb.PADDR(1, 0) === 0.U
+  private val apbIsRun = io.apb.PWRITE && io.apb.PADDR === ApbRunAddr
+  private val apbIdx = io.apb.PADDR(11, 2)
+
+  private val apbBeat = Wire(Vec(qcfg.nativeWidth, Valid(new QueenNativeCmd(qcfg))))
+  for (j <- 0 until qcfg.nativeWidth) {
+    apbBeat(j).valid := false.B
+    apbBeat(j).bits := DontCare
+  }
+  apbBeat(0).valid := apbAligned   // 非对齐不产生寄存器访问，仅回 PSLVERR
+  apbBeat(0).bits.op := Mux(apbIsRun, QueenNativeOp.RUN,
+    Mux(io.apb.PWRITE, QueenNativeOp.WRITE1, QueenNativeOp.READ))
+  apbBeat(0).bits.reg0Addr := Mux(apbIsRun, 0.U(10.W), apbIdx)
+  apbBeat(0).bits.reg1Addr := 0.U(10.W)
+  apbBeat(0).bits.data0 := Mux(io.apb.PWRITE && !apbIsRun, io.apb.PWDATA, 0.U(qcfg.xlen.W))
+  apbBeat(0).bits.data1 := 0.U(qcfg.xlen.W)
+  apbBeat(0).bits.swTag := Mux(apbIsRun, io.apb.PWDATA, 0.U(qcfg.xlen.W))
+
+  // Queen 优先：io.cmd.valid 时选 Queen，否则选 APB；未被选中的 APB 拉低 PREADY 等待。
+  private val selQueen = io.cmd.valid
+  regIf.io.cmd.valid := io.cmd.valid || apbReq
+  regIf.io.cmd.bits := Mux(selQueen, io.cmd.bits, apbBeat)
+  io.cmd.ready := regIf.io.cmd.ready
+  // resp.ready：Queen 被选时取下游 io.resp.ready，APB 被选时恒 1（APB 无条件接收读响应）。
+  regIf.io.resp.ready := Mux(selQueen, io.resp.ready, true.B)
+  io.resp.valid := regIf.io.resp.valid && selQueen
+  io.resp.bits := regIf.io.resp.bits
+  io.wrErr := Mux(selQueen, regIf.io.wrErr, VecInit(Seq.fill(qcfg.nativeWidth)(false.B)))
+
+  // APB 完成：被选且被接受当拍 PREADY=1；错误统一采 regIf wrErr(0)/resp.err，非对齐强制 PSLVERR（裁定 R-D）。
+  private val apbAccept = apbReq && !selQueen && regIf.io.cmd.ready
+  io.apb.PREADY := apbAccept
+  io.apb.PSLVERR := apbAccept && (!apbAligned || Mux(io.apb.PWRITE, regIf.io.wrErr(0), regIf.io.resp.bits.err))
+  io.apb.PRDATA := Mux(apbAccept && !io.apb.PWRITE && apbAligned, regIf.io.resp.bits.data, 0.U(qcfg.xlen.W))
 
   // 配置译码层：cfgRegs(live 组) → WorkerBeeRegister，反演软件位打包；CalcConfig/Executor 零改动。
   val regFile = Wire(new WorkerBeeRegister(cfg))
