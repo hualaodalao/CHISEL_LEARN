@@ -42,6 +42,14 @@ class ForagerBeeRegSpec extends AnyFlatSpec with Matchers {
         dut.io.cmd.bits(l).valid.poke(false.B)
         dut.io.cmd.bits(l).bits.poke(0.U.asTypeOf(new QueenNativeCmd(qcfg)))
       }
+      clearApb()
+    }
+    private def clearApb(): Unit = {
+      dut.io.apb.PSEL.poke(false.B)
+      dut.io.apb.PENABLE.poke(false.B)
+      dut.io.apb.PWRITE.poke(false.B)
+      dut.io.apb.PADDR.poke(0.U)
+      dut.io.apb.PWDATA.poke(0.U)
     }
     def reset(): Unit = {
       clearCmd()
@@ -112,6 +120,50 @@ class ForagerBeeRegSpec extends AnyFlatSpec with Matchers {
     def flushAck: Boolean = dut.io.flushAck.peek().litToBoolean
     def irq: Boolean = dut.io.irq.peek().litToBoolean
     def setFlush(req: Boolean): Unit = dut.io.flushReq.poke(req.B)
+
+    // --- APB3 调试口事务（字地址 addr，内部转字节地址 addr<<2）---
+    private def apbSetup(addr: Int, write: Boolean, data: BigInt): Unit = {
+      clearCmd()
+      dut.io.apb.PADDR.poke((addr << 2).U)
+      dut.io.apb.PWDATA.poke(data)
+      dut.io.apb.PWRITE.poke(write.B)
+      dut.io.apb.PSEL.poke(true.B)
+      dut.io.apb.PENABLE.poke(false.B)
+      stepBus() // SETUP 相
+      dut.io.apb.PENABLE.poke(true.B) // ACCESS 相
+    }
+    private def apbWait(): Unit = {
+      var t = 0
+      while (!dut.io.apb.PREADY.peek().litToBoolean && t < 30000) { stepBus(); t += 1 }
+      assert(dut.io.apb.PREADY.peek().litToBoolean, "APB PREADY 超时")
+    }
+    def apbWrite(addr: Int, data: BigInt): Boolean = { // 返回 PSLVERR
+      apbSetup(addr, write = true, data)
+      apbWait()
+      val e = dut.io.apb.PSLVERR.peek().litToBoolean
+      stepBus(); clearApb(); e
+    }
+    def apbRead(addr: Int): (BigInt, Boolean) = {
+      apbSetup(addr, write = false, 0)
+      apbWait()
+      val d = dut.io.apb.PRDATA.peek().litValue
+      val e = dut.io.apb.PSLVERR.peek().litToBoolean
+      stepBus(); clearApb(); (d, e)
+    }
+    // Queen 优先：Queen cmd.valid 时 APB 停等（PREADY=0）、Queen 可收（ready=1）
+    def apbStalledByQueen(): Boolean = {
+      clearCmd()
+      dut.io.apb.PADDR.poke(0.U)
+      dut.io.apb.PWRITE.poke(false.B)
+      dut.io.apb.PSEL.poke(true.B)
+      dut.io.apb.PENABLE.poke(true.B)
+      setLane(0, QueenNativeOp.RUN, 0, 0, 0, 0, 1)
+      dut.io.cmd.valid.poke(true.B)
+      val apbReady = dut.io.apb.PREADY.peek().litToBoolean
+      val queenReady = dut.io.cmd.ready.peek().litToBoolean
+      clearCmd()
+      !apbReady && queenReady
+    }
   }
 
   private def withSim(cfg: ForagerBeeConfig = defaultCfg,
@@ -275,6 +327,60 @@ class ForagerBeeRegSpec extends AnyFlatSpec with Matchers {
       sim.idle(1)
       (sim.readReg(0x60)._1 & 1) shouldBe 0
       sim.irq shouldBe false
+    }
+  }
+
+  it should "APB3 debug port reads/writes registers and reports PSLVERR" in {
+    withSim() { sim =>
+      sim.apbWrite(0x03, BigInt(0xdeadbeefL)) shouldBe false
+      sim.apbRead(0x03)._1 shouldBe 0xdeadbeefL
+      sim.apbWrite(0x00, BigInt(0xCC8)) shouldBe false
+      sim.apbRead(0x00)._1 shouldBe 0xCC8
+      val (st, e) = sim.apbRead(0x40)
+      e shouldBe false
+      (st & 2) shouldBe 2 // idle bit
+      sim.apbWrite(0x30, BigInt(1)) shouldBe true // 保留写 PSLVERR
+      sim.apbRead(0x100)._2 shouldBe true         // 保留读 PSLVERR
+    }
+  }
+
+  it should "APB3 DBG_RUN write triggers a command and returns completion" in {
+    val mem = mutable.HashMap.empty[BigInt, Byte]
+    val s = BigInt("81000b0000", 16); val d = BigInt("a1000b0000", 16)
+    put(mem, s, (1 to 16))
+    val result = withSim(prefill = mem) { sim =>
+      sim.apbWrite(0x00, BigInt(0xCC8))
+      sim.apbWrite(0x08, 16)
+      sim.apbWrite(0x03, s & 0xffffffffL)
+      sim.apbWrite(0x04, d & 0xffffffffL)
+      sim.apbWrite(0x05, ((s >> 32) & 0xff) | (((d >> 32) & 0xff) << 8))
+      sim.apbWrite(0xA0, BigInt(0x7777)) // TRACE_TAG
+      sim.apbWrite(0x23, BigInt(0x8888)) shouldBe false // DBG_RUN，swTag=0x8888
+      sim.waitComps(1)
+      sim.comps.head.swTag shouldBe 0x8888
+      sim.comps.head.error shouldBe false
+    }
+    for (i <- 0 until 16) result(d + i) shouldBe (i + 1).toByte
+  }
+
+  it should "APB3 yields to Queen cmd port (Queen priority)" in {
+    withSim() { sim =>
+      sim.apbStalledByQueen() shouldBe true
+    }
+  }
+
+  it should "APB3 reads/writes shadow during command execution" in {
+    val mem = mutable.HashMap.empty[BigInt, Byte]
+    val s = BigInt("81000c0000", 16); val d = BigInt("a1000c0000", 16)
+    put(mem, s, (1 to 16))
+    withSim(prefill = mem, writeDelay = 40) { sim =>
+      sim.copy1D(s, d, 16); sim.run(1) shouldBe true
+      sim.idle(2)
+      sim.deviceIdle shouldBe false // 命令执行中
+      sim.apbWrite(0x03, BigInt(0x12345678L)) shouldBe false
+      sim.apbRead(0x03)._1 shouldBe 0x12345678L
+      sim.waitComps(1)
+      sim.comps.head.error shouldBe false
     }
   }
 

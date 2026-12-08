@@ -14,11 +14,14 @@ import chisel3.util._
   *     cfgRegs 下一拍才稳定，故命令延迟一拍发射。
   *   - completion：Valid(QueenDsaCompletion)，Queen 无条件接收；error=1 时 hwSignal.enable 强制 0。
   *   - 错误中断：每引擎 done.err 脉冲路由到 regIf.intrSrc（IntrRFMS4 @0x60）；deviceIdle 强 idle 与 flush 四相。
+  *   - APB3 调试口：本地 FbApb3 slave 译成单 lane WRITE1/READ/RUN native beat，与 Queen 共享 RegIf.cmd，
+  *     Queen 优先（Queen cmd.valid 时 APB 停等）；执行期可读写 shadow；写 DBG_RUN(0x23) 触发 RUN（swTag=PWDATA）。
   *
   * 私有配置沿用 0x00..0x22 映射（见 spec 8.3）；状态仅 busy/idle/occupancy，不设 DONE/CREDIT 寄存器。
   */
 class ForagerBee(cfg: ForagerBeeConfig = ForagerBeeConfig(),
-    qcfg: QueenConfig = QueenConfig()) extends Module {
+    qcfg: QueenConfig = QueenConfig(),
+    apbCfg: FbApb3Config = FbApb3Config()) extends Module {
   require(cfg.addressWidth <= 40,
     s"ForagerBee: addressWidth(${cfg.addressWidth}) 须 <= 40（高 8 位拼槽寄存器 ABI 上限）")
   require(cfg.maxDims <= 5, s"ForagerBee: maxDims(${cfg.maxDims}) 须 <= 5")
@@ -43,6 +46,7 @@ class ForagerBee(cfg: ForagerBeeConfig = ForagerBeeConfig(),
     val flushReq   = Input(Bool())
     val flushAck   = Output(Bool())
     val irq        = Output(Bool())
+    val apb        = Flipped(new FbApb3(apbCfg))
     val bus        = Vec(cfg.numPorts, master(new FbStreamBus(cfg.dataWidth, cfg.addressWidth)))
   })
 
@@ -50,8 +54,47 @@ class ForagerBee(cfg: ForagerBeeConfig = ForagerBeeConfig(),
   // flush 不复位寄存器值（与 WorkerBee 一致）：只丢弃在途槽/pending 与核心排队命令，配置保持。
   private val regIf = Module(new QueenDsaRegIf(rcfg))
 
-  regIf.io.cmd <> io.cmd
-  io.resp <> regIf.io.resp
+  // --- APB3 调试口：译成单 lane native beat，与 Queen 共享 RegIf.cmd，APB 优先 ---
+  // 写→WRITE1、读→READ；写 DBG_RUN(0x23)→RUN（swTag=PWDATA，可经 APB 独立启动命令）。
+  private val apb = io.apb
+  private val apbSel = apb.PSEL
+  private val apbAccess = apbSel && apb.PENABLE
+  private val apbWord = apb.PADDR(apbCfg.addressWidth - 1, 2)
+  private val dbgRunAddr = 0x23.U(10.W)
+  private val apbIsDbgRun = apb.PWRITE && apbWord === dbgRunAddr
+  private val apbCmd = Wire(new QueenNativeCmd(qcfg))
+  apbCmd.op := Mux(apbIsDbgRun, QueenNativeOp.RUN.asUInt,
+    Mux(apb.PWRITE, QueenNativeOp.WRITE1.asUInt, QueenNativeOp.READ.asUInt)).asTypeOf(QueenNativeOp())
+  apbCmd.reg0Addr := Mux(apbIsDbgRun, 0.U(10.W), apbWord.pad(10))
+  apbCmd.reg1Addr := 0.U(10.W)
+  apbCmd.data0 := apb.PWDATA
+  apbCmd.data1 := 0.U(qcfg.xlen.W)
+  apbCmd.swTag := Mux(apbIsDbgRun, apb.PWDATA, 0.U(qcfg.xlen.W))
+  private val apbVec = Wire(Vec(lanes, Valid(new QueenNativeCmd(qcfg))))
+  for (l <- 0 until lanes) {
+    apbVec(l).valid := (l == 0).B && apbAccess
+    apbVec(l).bits := apbCmd
+  }
+  // Queen 优先仲裁：Queen cmd.valid 时占用 cmd 口，APB 停等（PREADY=0）；
+  // Queen 不呈现 beat 时（含命令执行期）APB 可访问 shadow。
+  private val queenOwn = io.cmd.valid
+  when(queenOwn) {
+    regIf.io.cmd.valid := true.B
+    regIf.io.cmd.bits := io.cmd.bits
+  }.otherwise {
+    regIf.io.cmd.valid := apbAccess
+    regIf.io.cmd.bits := apbVec
+  }
+  io.cmd.ready := queenOwn && regIf.io.cmd.ready
+  // APB 零等待从机：写恒可收、读组合当拍返回；RUN 取 startReady（无 credit 时 PREADY=0 停等）；Queen 占用时停等
+  apb.PREADY := apbAccess && !queenOwn && regIf.io.cmd.ready
+  apb.PRDATA := regIf.io.resp.bits.data
+  apb.PSLVERR := Mux(apb.PWRITE, regIf.io.wrErr(0), regIf.io.resp.bits.err)
+
+  // Queen QRD resp：契约要求 resp.ready 恒 1，内部置 1 使 APB 读可独立工作；io.resp 仅输出 valid/data/err
+  regIf.io.resp.ready := true.B
+  io.resp.valid := regIf.io.resp.valid
+  io.resp.bits := regIf.io.resp.bits
   io.wrErr := regIf.io.wrErr
   io.irq := regIf.io.irq
   regIf.io.statusRegs(0) := Cat(0.U(14.W), fb.io.occupancy.pad(16), fb.io.idle, fb.io.busy)

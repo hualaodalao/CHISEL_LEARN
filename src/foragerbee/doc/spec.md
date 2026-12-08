@@ -1,8 +1,8 @@
 # ForagerBee DMA 硬件规格
 
-文档版本：`v6.1.0`
+文档版本：`v6.2.0`
 
-修订日期：`2026-11-27`
+修订日期：`2026-12-08`
 
 ## 版本控制
 
@@ -16,6 +16,7 @@
 
 | 版本号 | 日期 | 修改内容 | 相关 Feature ID |
 |---|---|---|---|
+| v6.2.0 | 2026-12-08 | 兼容新增：顶层 APB3 32-bit 调试口（本地 FbApb3），译 WRITE1/READ/RUN 复用 QueenDsaRegIf；Queen 优先仲裁、执行期可读写 shadow；写 DBG_RUN(0x23) 触发 RUN（swTag=PWDATA）；零等待从机、PSLVERR；新增 8.4 与 FB-F032 | FB-F032 |
 | v6.1.0 | 2026-11-27 | 默认 writeOutstandingDepth 1→64（非阻塞写）；RTL 交付面收为默认配置一套（src/foragerbee/verilog/），ForagerBeeElaborate 仅发射基线，删除 verilog_wrshared/verilog_nbwr/verilog_nbwr_shared 三套产物目录；共享写/其他深度仍为合法编译期选项，elaboration 守卫由 ForagerBeeSpec 覆盖 | FB-F016/FB-F017 |
 | v6.0.1 | 2026-11-25 | 勘误：flush 不再复位 RegIf 寄存器值（去掉 withReset(reset||flushReq)，与 WorkerBee 一致）；flush 仅丢弃在途上下文槽/pending 与核心排队命令，shadow/live 配置、TRACE_TAG、hwSignal、中断寄存器保持；flush 用例补寄存器保持断言 | FB-F031 |
 | v6.0.0 | 2026-11-25 | **顶层 ABI 变更（Queen 设备化）**：ForagerBee 顶层即 Queen 设备（镜像 WorkerBee），外露 native beat/resp/wrErr/completion/deviceIdle/flushReq/flushAck/irq；原始 Stream 核心降为内部 FbCore（新增每引擎 errPulse 输出），删除包装层 ForagerBeeReg；错误中断 errPulse→regIf.intrSrc（intrWidth=numPorts）；hwSignal/traceTag RUN 当拍采样随 completion 回传；发射入口 ForagerBeeElaborate 发射 Queen 顶层 | FB-F031 |
@@ -158,6 +159,7 @@ TRANSPOSE：ByteReader -> 原 tile buffer -> 专用带 strobe 写通路
 | FB-F029 | IM2COL 水平边界与 dilation | 已实现 | `dW=1` 整窗有效则 burst，否则逐 kw fallback；无效元素不读源 | 5.1.6 |
 | FB-F030 | 可编程 `padValue` | 已实现 | 低目的元素位重复，转换后填充，不对 padValue 做数值转换 | 5.1.3、5.1.6 |
 | FB-F031 | 寄存器配置接口（ForagerBee 顶层） | 已实现 | ForagerBee 顶层即 Queen 设备，复用 Queen QueenDsaRegIf/QueenDsaCompletion；native beat（WRITE1/WRITE2/READ/RUN）单 ready、resp 仅 QRD、wrErr 脉冲；RUN 反压、credit=N 上下文槽按完成归还、completion 端口回传、errPulse→intrSrc 中断、核心最小 flush；raw Stream 降为内部 FbCore | 8.3 |
+| FB-F032 | APB3 调试口 | 已实现 | 本地 FbApb3 32-bit slave，译 WRITE1/READ/RUN 复用 QueenDsaRegIf；Queen 优先仲裁、执行期可读写 shadow；写 DBG_RUN(0x23) 触发 RUN（swTag=PWDATA）；零等待从机、PSLVERR | 8.4 |
 
 功能表仅索引；详细合法域、限制和验证状态见对应章节及第 14 章。
 
@@ -440,6 +442,7 @@ MX 反量化未实现；本轮对原 quantizer 不作额外数值正确性承诺
 | `flushReq` | 输入 | 1 | flush 四相请求 |
 | `flushAck` | 输出 | 1 | 核心排空后 ack |
 | `irq` | 输出 | 1 | (intrRaw & ~intrMask).orR |
+| `apb` | 从接口 | FbApb3（APB3，32-bit 数据） | 早期调试寄存器访问；Queen 优先仲裁，见 8.4 |
 | `bus[p]` | 主接口 | FbStreamBus × numPorts | 读独占，写可重映射 |
 | `bus[p].rd` | 输出 Stream | addr[addressWidth]、len[8] | 对齐物理地址，len+1 beat |
 | `bus[p].rdData` | 输入 Stream | data[dataWidth]、sof/eof/err 各 1 | 读数据及错误 |
@@ -743,7 +746,29 @@ SG 硬件额外要求 dataWidth>=addressWidth+16，否则该通道 SG 命令报�
 
 #### 8.3.5 验证状态
 
-ForagerBeeRegSpec 9/9 通过（DUT 为 ForagerBee 顶层）：复位 idle 与 35 槽写读回环、非法写 wrErr 脉冲/保留读 err、40 bit 高地址 COPY 与 completion swTag、N=1 credit 耗尽 RUN 反压与完成恢复、多引擎乱序 completion 逐条 swTag 跟踪、hwSignal RUN 采样与 error 强制 enable=0、TRACE_TAG rs2=0 沿用/非 0 覆盖、命令错误路由中断 raw 与 W1C 清除、flush 四相丢弃排队命令。内部核心 FbCore 既有回归 ForagerBeeSpec 148/148 + ForagerBeeByteSpec 全绿不受影响（核心仅新增 flush 输入与 errPulse 输出）。
+ForagerBeeRegSpec Queen 契约 9 项通过（DUT 为 ForagerBee 顶层；APB 用例见 8.4.1，suite 共 13 项）：复位 idle 与 35 槽写读回环、非法写 wrErr 脉冲/保留读 err、40 bit 高地址 COPY 与 completion swTag、N=1 credit 耗尽 RUN 反压与完成恢复、多引擎乱序 completion 逐条 swTag 跟踪、hwSignal RUN 采样与 error 强制 enable=0、TRACE_TAG rs2=0 沿用/非 0 覆盖、命令错误路由中断 raw 与 W1C 清除、flush 四相丢弃排队命令。内部核心 FbCore 既有回归 ForagerBeeSpec 148/148 + ForagerBeeByteSpec 全绿不受影响（核心仅新增 flush 输入与 errPulse 输出）。
+
+### 8.4 APB3 调试口（FB-F032）
+
+顶层另含一个 **APB3 32-bit slave 调试口** `apb`（本地 `FbApb3` bundle，无 PSTRB/PPROT，含 PREADY/PSLVERR），供外部在早期调试阶段经 APB 访问寄存器。字节地址默认 12-bit，**字索引 = PADDR>>2**，覆盖与 Queen 相同的寄存器空间（配置 0x00–0x22、状态 0x40、中断 0x60–0x6C、hwSignal 0x80/0x81、TRACE_TAG 0xA0）。
+
+**桥接**：APB 事务译成单 lane native beat 复用 QueenDsaRegIf 全部寄存器逻辑（不重复造寄存器）：
+
+| APB 操作 | native beat | 说明 |
+|---|---|---|
+| 写（PWRITE=1，非 0x23） | WRITE1 | reg0Addr=字索引、data0=PWDATA；写恒可收，wrErr→PSLVERR |
+| 读（PWRITE=0） | READ | resp 组合当拍返回，PRDATA=resp.data、PSLVERR=resp.err |
+| 写 DBG_RUN（字地址 0x23） | RUN | swTag=PWDATA，可经 APB 独立启动命令；取 startReady，无 credit 时 PREADY=0 停等 |
+
+仅支持 WRITE1/READ/RUN（无 WRITE2）。DBG_RUN 是写触发地址，读 0x23 仍按保留返回 PSLVERR。
+
+**仲裁（Queen 优先）**：APB 与 Queen 上游共享 RegIf.cmd 口。`Queen cmd.valid` 时 Queen 占用、APB 停等（PREADY=0）；Queen 不呈现 beat 时（**含命令执行期**）APB 占用。因此执行期 APB 可读写 **shadow** 组（写落 shadow、QRD 读 shadow，与在途命令使用的 live 组隔离，安全）。
+
+**零等待从机**：写/读在 ACCESS 相当拍完成（PREADY=1）；RUN 触发与 Queen 占用时插入等待态（PREADY=0）。PSLVERR 写取 wrErr(0)、读取 resp.err。resp.ready 内部恒置 1（Queen 契约），APB 读可独立工作。
+
+#### 8.4.1 验证状态
+
+ForagerBeeRegSpec APB 用例通过：APB 配置写读回环与状态读、保留写/读 PSLVERR、DBG_RUN 触发 COPY 并按 swTag 回传 completion、Queen 优先（Queen RUN 呈现时 APB PREADY=0 且 Queen ready=1）、命令执行期 APB 读写 shadow。
 
 ## 9. 时序与复位规范
 
