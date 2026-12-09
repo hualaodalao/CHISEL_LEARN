@@ -619,7 +619,7 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
         }
     }
 
-    it should "turn a read error into a kind-4 fault without a writeback or a trap" in {
+    it should "turn a read error into a kind-4 fault with a sentinel writeback and no trap" in {
         val cfg = QueenConfig()
         simulate(new QueenTop(cfg)) { dut =>
             val d = new Driver(dut, cfg)
@@ -628,9 +628,10 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
             d.asyncWrites shouldBe empty
             d.resp(gemm = Some((BigInt(0), true)))
             d.step()
-            d.asyncWrites shouldBe empty
+            d.asyncWrites shouldBe Vector((5, BigInt("deadbeef", 16)))
             d.traps shouldBe empty
             dut.io.faultValid.expect(true.B)
+            dut.io.faultIrq.expect(true.B)
             dut.io.faultKind.expect(4.U)
             dut.io.faultEndpoint.expect(Gemm.U)
             dut.io.faultCode.expect(0.U)

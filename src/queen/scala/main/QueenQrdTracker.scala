@@ -15,7 +15,7 @@ class QueenQrdEntry(val cfg: QueenConfig) extends Bundle {
   * 三个来源各自缓存早到响应，跨端点乱序到达仍按程序序退休。
   * 准入已为每条在途 QRD 预留一个响应槽，故 resp.ready 恒 1。
   * flush 期间所有 entry 回 dummy（`0xdeadbeef`，不报错误），旧响应被排空丢弃。
-  * 无标量退休端口：写回走 asyncRd，rd=x0 与读错误只内部出队；读错误另走 rdError 供顶层记 fault。
+  * 无标量退休端口：写回走 asyncRd，rd=x0 只内部出队；读错误照常写回哨兵值，并另走 rdError 供顶层记 fault。
   */
 class QueenQrdTracker(val cfg: QueenConfig) extends Module {
     val io = IO(new Bundle {
@@ -74,13 +74,13 @@ class QueenQrdTracker(val cfg: QueenConfig) extends Module {
     dummyResp.data := BigInt("deadbeef", 16).U(32.W)
     private val headResp = Mux(head.dummy, dummyResp, respBits(head.source))
     private val headReady = headValid && (head.dummy || respValid(head.source))
-    private val writeBack = head.rdIndex =/= 0.U && !headResp.err
+    private val writeBack = head.rdIndex =/= 0.U
 
     io.asyncRd.valid := headReady && writeBack
     io.asyncRd.bits.addr := head.rdIndex
-    io.asyncRd.bits.data := headResp.data
+    io.asyncRd.bits.data := Mux(headResp.err, dummyResp.data, headResp.data)
 
-    // 没有写回的情形（rd=x0、读错误）无需等 CPU，直接出队。
+    // 没有写回的情形（rd=x0）无需等 CPU，直接出队。
     private val pop = headReady && (!writeBack || io.asyncRd.ready)
     io.rdError.valid := pop && headResp.err && !io.flushing
     io.rdError.bits := head.source

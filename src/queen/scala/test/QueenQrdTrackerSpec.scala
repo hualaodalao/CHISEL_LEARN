@@ -14,6 +14,7 @@ class QueenQrdTrackerSpec extends AnyFlatSpec with Matchers with ChiselSim {
 
     private case class Entry(pc: BigInt, rd: Int, source: Int)
     private case class Pop(pc: BigInt, rdValid: Boolean, rdIndex: Int, err: Boolean)
+    private val sentinel = BigInt("deadbeef", 16)
 
     private class Driver(dut: QueenQrdTracker, cfg: QueenConfig) {
         private val lanes = cfg.instructionLanes
@@ -69,7 +70,8 @@ class QueenQrdTrackerSpec extends AnyFlatSpec with Matchers with ChiselSim {
             val head = entries.headOption
             val headResp = head.flatMap(e => fifos(e.source).headOption)
             val headReady = head.nonEmpty && headResp.nonEmpty
-            val writeBack = head.exists(_.rd != 0) && headResp.exists(!_._2)
+            val writeBack = head.exists(_.rd != 0)
+            val respData = headResp.map(r => if (r._2) sentinel else r._1).getOrElse(BigInt(0))
             val asyncValid = headReady && writeBack
             val pop = headReady && (!writeBack || asyncReady)
             dut.io.asyncRd.valid.expect(asyncValid.B)
@@ -81,10 +83,10 @@ class QueenQrdTrackerSpec extends AnyFlatSpec with Matchers with ChiselSim {
             }
             if (asyncValid) {
                 dut.io.asyncRd.bits.addr.expect(head.get.rd.U)
-                dut.io.asyncRd.bits.data.expect(headResp.get._1.U)
+                dut.io.asyncRd.bits.data.expect(respData.U)
             }
             if (asyncValid && asyncReady) {
-                asyncWrites = asyncWrites :+ ((head.get.rd, headResp.get._1))
+                asyncWrites = asyncWrites :+ ((head.get.rd, respData))
             }
             if (pop) {
                 pops = pops :+ Pop(head.get.pc, writeBack, head.get.rd, headResp.get._2)
@@ -217,7 +219,7 @@ class QueenQrdTrackerSpec extends AnyFlatSpec with Matchers with ChiselSim {
         }
     }
 
-    it should "pop rd=x0 without a writeback and report err on rdError instead of a trap" in {
+    it should "pop rd=x0 without a writeback and answer an errored read with the sentinel" in {
         val cfg = QueenConfig()
         simulate(new QueenQrdTracker(cfg)) { dut =>
             val d = new Driver(dut, cfg)
@@ -225,9 +227,80 @@ class QueenQrdTrackerSpec extends AnyFlatSpec with Matchers with ChiselSim {
             d.respond(0, 0xaa)
             d.respond(1, 0xbb, err = true)
             d.settle(4)
-            d.pops shouldBe Vector(Pop(0x700, false, 0, false), Pop(0x704, false, 7, true))
-            d.asyncWrites shouldBe empty
+            d.pops shouldBe Vector(Pop(0x700, false, 0, false), Pop(0x704, true, 7, true))
+            d.asyncWrites shouldBe Vector((7, sentinel))
             d.rdErrors shouldBe Vector(1)
+        }
+    }
+
+    it should "write the sentinel and report rdError in the same cycle as the writeback" in {
+        val cfg = QueenConfig()
+        simulate(new QueenQrdTracker(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            d.cycle(d.alloc(0 -> Entry(0x740, 6, 2)))
+            d.respond(2, 0x55, err = true)
+            d.settle(1)
+            d.pops shouldBe Vector(Pop(0x740, true, 6, true))
+            d.asyncWrites shouldBe Vector((6, sentinel))
+            d.rdErrors shouldBe Vector(2)
+        }
+    }
+
+    it should "hold the sentinel writeback and rdError while the writeback port is backpressured" in {
+        val cfg = QueenConfig()
+        simulate(new QueenQrdTracker(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            d.cycle(d.alloc(0 -> Entry(0x780, 4, 1)))
+            d.asyncReady = false
+            d.respond(1, 0x66, err = true)
+            d.settle(4)
+            d.pops shouldBe empty
+            d.asyncWrites shouldBe empty
+            d.rdErrors shouldBe empty
+            d.asyncReady = true
+            d.settle(1)
+            d.pops shouldBe Vector(Pop(0x780, true, 4, true))
+            d.asyncWrites shouldBe Vector((4, sentinel))
+            d.rdErrors shouldBe Vector(1)
+        }
+    }
+
+    it should "answer a flushed entry with the sentinel and no rdError" in {
+        val cfg = QueenConfig()
+        simulate(new QueenQrdTracker(cfg)) { dut =>
+            dut.io.alloc.foreach { a =>
+                a.valid.poke(false.B); a.bits.pc.poke(0.U)
+                a.bits.rdIndex.poke(0.U); a.bits.source.poke(0.U)
+            }
+            dut.io.resp.foreach { r =>
+                r.valid.poke(false.B); r.bits.data.poke(0.U); r.bits.err.poke(false.B)
+            }
+            dut.io.asyncRd.ready.poke(true.B)
+            dut.io.markDummy.poke(false.B)
+            dut.io.flushing.poke(false.B)
+            dut.reset.poke(true.B)
+            dut.clock.step(2)
+            dut.reset.poke(false.B)
+
+            val a = dut.io.alloc(0)
+            a.valid.poke(true.B)
+            a.bits.pc.poke(0x900.U)
+            a.bits.rdIndex.poke(9.U)
+            a.bits.source.poke(0.U)
+            // 同拍 markDummy 覆盖新分配的 entry，它永远等不到真实响应。
+            dut.io.markDummy.poke(true.B)
+            dut.clock.step()
+            a.valid.poke(false.B)
+            dut.io.markDummy.poke(false.B)
+
+            dut.io.used.expect(1.U)
+            dut.io.asyncRd.valid.expect(true.B)
+            dut.io.asyncRd.bits.addr.expect(9.U)
+            dut.io.asyncRd.bits.data.expect(sentinel.U)
+            dut.io.rdError.valid.expect(false.B)
+            dut.clock.step()
+            dut.io.used.expect(0.U)
+            dut.io.idle.expect(true.B)
         }
     }
 

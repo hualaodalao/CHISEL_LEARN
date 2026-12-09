@@ -587,12 +587,12 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
         }
     }
 
-    it should "return err for a read outside the device register window" in {
+    it should "return err with a sentinel writeback for a read outside the device register window" in {
         simulate(new QueenConfigPathDut(cfg, rcfg)) { dut =>
             val d = new Driver(dut)
             d.offer(0 -> qrd(Gemm, 0x300, 5, pc = 0xd00))
             d.settle()
-            d.asyncWrites shouldBe empty
+            d.asyncWrites shouldBe Vector((5, BigInt("deadbeef", 16)))
             dut.io.faultValid.expect(true.B)
             dut.io.faultKind.expect(4.U)
             dut.io.faultEndpoint.expect(Gemm.U)
