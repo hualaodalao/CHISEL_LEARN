@@ -27,6 +27,7 @@ VPU 不归 Scheduler 调度或管理。Scheduler 只调度 GEMM 和 DMA，并提
 - **V2 不提供 Queen 侧完成通知机制**：没有 notify 位、没有 notify pulse、没有通知计数寄存器。`inst[25]` 除 `SIGNAL_EVENT` 的 set/clr 外一律为保留位，必须为 0。
 - CPU 感知完成走两条通路：单引擎完成由**设备自己的中断**上报；跨引擎条件由 event/timeline 表达，`WAIT_*` 在硬件里阻塞派发，CPU 不参与（见第 15 章）。
 - 除 `QRD` 外，Queen 指令均为异步操作，前端接受入队后即可退休。标量核 RISC-V `FENCE` 只约束 CPU 侧退休与规定的内存访问顺序，不等待已退休异步命令对应的 DSA/VPU 执行完成。等待 GEMM/DMA idle 必须另向 Queen 发送 DSA fence；VPU 完成等待由 VPU 侧机制保证。
+- GEMM/DMA 两条指令队列是**内存队列**：指令先写进软件指定的内存环，再由队列读侧取回派发。软件必须先配置基址/容量，并让每组配置写以 `RUN`（或 `QRD`）收尾，详见 2.4。
 
 ---
 
@@ -67,6 +68,32 @@ VPU 不归 Scheduler 调度或管理。Scheduler 只调度 GEMM 和 DMA，并提
 - 每条 Queen 指令最多读取两个 GPR，软件封装通常只需使用 `t0/t1` 等 caller-saved 临时寄存器，不会形成明显寄存器压力。
 
 使用 GPR 传递 32-bit 动态参数可以避免 2～4 条指令拼成一个有状态 macro，也避免 macro 中途发生异常、队列阻塞或上下文切换时的恢复问题。
+
+### 2.4 GEMM/DMA 内存队列的软件约定
+
+GEMM/DMA 两条端点队列是**内存队列**：CPU 发出的指令先写进软件指定的内存环，再由队列读侧取回并派发给设备。软件必须遵守下面几条约定。
+
+**配置先行**（寄存器映射见 `queenHarewareInterface.md` 第 15 章）：
+
+| 地址 | 名称 | 读写 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `0x70` | `Q_BASE_GEMM` | RW | 队列基址（字节），低 6 位必须为 0（64 字节对齐） |
+| `0x71` | `Q_BASE_DMA` | RW | 同上 |
+| `0x72` | `Q_CAP_GEMM` | RW | 容量（项数），0 = 该队列不准入 |
+| `0x73` | `Q_CAP_DMA` | RW | 同上 |
+| `0x74..0x77` | `Q_WPTR_*` / `Q_RPTR_*` | RO | 已提交写指针 / 读指针，调试用 |
+| `0x78` | `Q_OSTATE` | RO | 队列状态（`{empty, wrOutstanding}`，3 bit；地址 bit0 选队列，故该地址恒给 GEMM 队列），调试用，正常运行不轮询 |
+
+- 这组寄存器在 SCHED 地址空间，**只能由 `QWR1` 访问**：`QWR2` 的 `regBase` 只有 6 位（覆盖 `0x00..0x3F`），够不到该区；用 `QWR2` 指向该区按非法写地址报 `wrErr`。
+- 复位后 `Q_BASE_*`/`Q_CAP_*` 全为 0，两条队列都「不准入」：CPU 发 GEMM/DMA 指令会一直等前端 ready，不报错也不丢指令。
+- **顺序约定**：这些寄存器走 SCHED 通路，与 GEMM/DMA 队列指令之间**没有顺序保证**。软件必须在该队列发出第一条指令之前完成基址与容量配置；运行中改配置需自行保证该队列已空。
+- 配置非法（基址未 64 字节对齐、`基址 + 容量 × 64` 越出地址空间、容量超过 `QueenConfig.cmdRingDepth`）时该队列不发任何总线请求，并报 kind=5/code 1。
+
+**提交边界**：队列项只有在**同一项里含 `RUN`（`QCTRL cmd=4'b1001`）或 `QRD`** 时，才会在它的写响应返回后提交给读侧；一个既无 `RUN` 也无 `QRD` 的项永远不会被取指执行。因此**每组配置写必须以一条 `RUN`（或 `QRD`）收尾**——边界项把它之前的项一并提交。
+
+**写侧应答即退休**：GEMM/DMA 指令在队列写侧收下即应答，CPU 侧指令照常退休，此时该项可能还在写内存的路上；`QRD` 例外，要等读侧真正执行后才经 `asyncRd` 应答。写内存阶段失败无法回溯成同步异常，只能报 kind=5/code 0（见 16.3）。
+
+**容量与在途**：队列满时前端 ready 拉低，CPU 被反压，指令不丢不重；已开头的写突发必须发完，flush 也不能掐断。`QRD` 在前端接受时就占用在途表槽位，`qrdDepth` 是系统内 QRD 总数上限（已接受未执行 + 执行中 + 已响应未退休），软件发出的 QRD 总量不得超过它。
 
 ---
 
@@ -134,7 +161,7 @@ qwr1 endpoint, regAddr, rs1
 | `inst[11:7]` | 5 | rd | CPU 目的寄存器 |
 | `inst[6:0]` | 7 | opcode | 固定 `7'b0001011` |
 
-`QRD` 的完成由 `asyncRd` 写回表达——CPU 用 rd 记分板清依赖即可，**Queen 不提供退休通告端口**。`rd=x0` 的读没有写回，按 fire-and-forget 处理；读错误也不写回，改记 fault。CPU 顺序发送请求，Queen 按 `QRD` 请求顺序返回，因此请求/响应接口不需要 transaction ID。
+`QRD` 的完成由 `asyncRd` 写回表达——CPU 用 rd 记分板清依赖即可，**Queen 不提供退休通告端口**。`rd=x0` 的读没有写回，按 fire-and-forget 处理；读错误照常写回，但数据是哨兵值 `0xdeadbeef`，同时记 fault kind=4。CPU 顺序发送请求，Queen 按 `QRD` 请求顺序返回，因此请求/响应接口不需要 transaction ID。
 
 即使允许多个 `QRD` 在途，CPU 也只需按顺序保留目的 `rd`，将第 N 个读响应对应到第 N 个读请求。不同端点的读延迟可以不同，但 Queen 不得将后发请求的响应提前返回；实现可以串行处理读请求，或在内部缓存早到响应以维持顺序。写与控制指令不产生读响应，不占用该响应顺序。
 
@@ -430,7 +457,9 @@ aux        = 0
 
 Scheduler polling 间隔 N 通过 SCHED `0x02 POLL_INTERVAL` 设置，复位默认值为 8 cycle，写 0 非法（报 `wrErr` 并保持原值）。N 为正整数，不在指令编码中携带。
 
-每 N cycle 最多发起一次 32-bit polling 读取；实际发起还受总线 ready 和内存主接口在途容量（`memDepth`，默认 8）限制。读值等于 `rs2` 时命令完成并放行后续，否则等满 N 拍再读。地址未 4-byte 对齐时不发请求，直接产生 kind=3/code=1 的 fault 并消费该命令。总线错误产生 kind=3/code=0 的 fault。
+每 N cycle 最多发起一次 32-bit polling 读取；实际发起还受总线 ready 和内存主接口在途容量（`memInflightDepth`，默认 8）限制。读值等于 `rs2` 时命令完成并放行后续，否则等满 N 拍再读。地址未 4-byte 对齐时不发请求，直接产生 kind=3/code=1 的 fault 并消费该命令。总线错误产生 kind=3/code=0 的 fault。
+
+**`POLL_INTERVAL` 下限由软件保证**：`POLL_EQ`/`ATOMIC_RMW` 在共享内存主接口上严格优先于两条队列的写侧与取指，**硬件不加防饿死保底**。N 过小（例如每拍都重读）会让 GEMM/DMA 队列的取指长期拿不到总线；软件必须按「队列取指可容忍的最长等待」来定 N，而不是按期望的响应延迟。
 
 **超时**：SCHED `0x03 POLL_TIMEOUT`（RW，复位 **0 = 禁用**）给出一条 `POLL_EQ` 命令从开始到完成的最大 cycle 数。计数在命令启动时装载、`POLL_EQ` 持有派发点期间逐拍递减（含等响应与等间隔）。到 0 即超时：
 
@@ -467,7 +496,12 @@ flag       = 0
 
 Scheduler 必须通过具备原子语义的总线事务实现；若底层互连不支持与外部 CPU/cache 一致的 atomic，则该能力只能用于明确标记为 non-cacheable 且由 Scheduler 独占原子访问的地址区间。
 
-**完成语义（已裁定）**：`ATOMIC_RMW` **发出即放行**，不等待响应，也不产生 CPU 可见完成通知；效果只是内存副作用。最多 `memDepth`（默认 8）笔在途。总线按请求序返回响应，因此排在后续 `POLL_EQ` 之前的 `ATOMIC_RMW` 必然先落地，顺序无需额外握手。
+**原子性取决于集成配置**（`QueenConfig.extAtomic`，例化时决定）：
+
+- `extAtomic = true`：`ATOMIC_RMW` 编码成 AXI5 ATOP 事务交外部执行——`ADD = 0x10`、`CLR = 0x11`、`SET = 0x13` 为 AtomicStore（只需 B 响应），`SWAP = 0x30` 为 AtomicSwap（除 B 外 R 通道带回原值，原值不回 CPU）。对 CPU/cache 一致。
+- `extAtomic = false`：Queen 自行「先读后写」，`SWAP` 直接写。**该序列不是原子的**：软件必须保证目标地址在这段时间内不被其它主机并发写。
+
+**完成语义（已裁定）**：`ATOMIC_RMW` **发出即放行**，不等待响应，也不产生 CPU 可见完成通知；效果只是内存副作用。最多 `memInflightDepth`（默认 8）笔在途。访存口是 AXI4 主口：响应按 ID 归回在途槽位后**按请求序退休**，因此排在后续 `POLL_EQ` 之前的 `ATOMIC_RMW` 必然先落地，顺序无需额外握手；集成方只需满足 AXI「同 ID 按序返回、异 ID 可乱序」。
 
 地址未对齐时不发请求，直接产生 kind=3/code=1 的 fault 并消费该命令；总线错误产生 kind=3/code=0 的异步 fault。V2 基础指令不返回 old value。
 
@@ -491,7 +525,7 @@ CPU 感知后端完成有两条通路：
 - `FENCE/WAIT_*` 只阻塞本端点后续派发，不产生任何 CPU 可见事件。软件不得把"指令已退休"当作设备工作已完成。
 - 设备中断是电平 + sticky 位，同一位在软件读走前多次完成会合并；需要计数时用设备私有的完成计数寄存器，Queen 不提供。
 - **`POLL_EQ`/`ATOMIC_RMW` 不产生 CPU 可见完成通知**（已裁定，见第 13/14 章）：`POLL_EQ` 阻塞 SCHED 派发点，`ATOMIC_RMW` 发出即放行。CPU 需要感知时读内存本身。
-- 同步状态的软件读通路已落地：`QRD endpoint=SCHED` 读 `0x02 POLL_INTERVAL`、`0x03 POLL_TIMEOUT`、`0x40..0x5F EVENT[0..31]`、`0x60..0x67 TIMELINE[0..7]`、`0x68..0x6B FAULT_VALID/KIND/ENDPOINT/CODE`、`0x6C IDLE`；`QWR1 endpoint=SCHED, 0x00` 清 fault、`0x01` 触发恢复。完整映射见 `queenHarewareInterface.md` 第 15 章。
+- 同步状态的软件读通路已落地：`QRD endpoint=SCHED` 读 `0x02 POLL_INTERVAL`、`0x03 POLL_TIMEOUT`、`0x40..0x5F EVENT[0..31]`、`0x60..0x67 TIMELINE[0..7]`、`0x68..0x6B FAULT_VALID/KIND/ENDPOINT/CODE`、`0x6C IDLE`、`0x70..0x78` 队列配置与指针；`QWR1 endpoint=SCHED, 0x00` 清 fault、`0x01` 触发恢复。完整映射见 `queenHarewareInterface.md` 第 15 章。
 
 ---
 
@@ -502,9 +536,10 @@ CPU 感知后端完成有两条通路：
 - CPU 顺序发出 Queen ISA 请求，Scalar Core decoder 按 endpoint 路由到 Queen 或 VPU 前端。请求握手时，对应前端锁存指令和 PC，并为完整请求及所需源操作数预留 entry；CPU 在约定的下一周期返回源 GPR 值，接收前端将其锁存到对应 entry，后续执行不再读取 CPU GPR。
 - 除 `QRD` 外，`QWR1/QWR2/QCTRL` 都是异步操作，给到对应前端接收队列并成功入队后即可退休。VPU 目标指令由 Scalar Core decoder 直接送入 VPU 独立前端，不进入 Queen，也不表示由 Scheduler 管理 VPU。
 - 配置写与 `RUN` 都在前端入队后退休，不等待设备应用配置、启动执行或设备 idle。
+- GEMM/DMA 指令在**内存队列写侧收下即应答**（见 2.4）：CPU 侧指令照常退休，该项此时可能还在写内存的路上，读侧稍后才取回派发。写内存阶段失败只能报异步 fault kind=5/code 0，不能回溯成同步异常。
 - fence/wait/polling 指令同样在前端入队后退休，其等待/比较条件在对应后端执行。CPU 可继续发送后续指令，直至前端队列背压。
 - fence/wait 完成不产生 CPU 可见事件；设备工作完成由设备自己的中断上报。
-- `QRD` 的 rd 依赖由 `asyncRd` 写回清除，没有独立的退休通告。`rd=x0` 与读错误都不写回：前者按 fire-and-forget，后者记 fault kind=4。读响应只对应读请求，接口不要求 transaction ID。
+- `QRD` 的 rd 依赖由 `asyncRd` 写回清除，没有独立的退休通告。`rd=x0` 不写回，按 fire-and-forget 处理；读错误照常写回 `data=0xdeadbeef` 并记 fault kind=4——软件据此判别该读失败，不要把哨兵值当真实数据。读响应只对应读请求，接口不要求 transaction ID。
 
 ### 16.2 Backpressure
 
@@ -549,6 +584,22 @@ faultPc
 
 发生异步错误后，关联 timeline 不得发布成功值；相关队列冻结并通知 CPU，由软件执行 flush/reset。
 
+kind=5「指令队列」是内存队列引入的异步错误来源（`faultKindWidth = 3`，kind 0..4 已占用）：
+
+| code | 含义 | endpoint |
+| :---: | :--- | :--- |
+| 0 | 队列内存读写总线错误 | 0 = GEMM 队列、1 = DMA 队列 |
+| 1 | 队列配置非法（基址未 64 字节对齐、`基址 + 容量 × 64` 越界、容量超过 `cmdRingDepth`） | 3 = SCHED |
+
+kind=5/code 1 是配置电平，只在它拉高的那一拍上报一次；软件改对配置前不会重复触发。
+
+**kind=5/code 0 的软件恢复约定**：该错误发生在队列写侧已经应答之后——CPU 侧 ROB 项早已退休，软件拿不到同步异常，只能接受中断恢复：
+
+1. 读 SCHED `FAULT_VALID/KIND/ENDPOINT/CODE` 判出是哪条队列；
+2. 触发恢复流程（`QCTRL FLUSH`、写 SCHED `0x01 RECOVER` 或 sys 级 `flushReq`）：队列指针清零，环内未提交的项全部丢弃；
+3. **把该队列环内的内容整体视为不可信**——出错的那一项可能只写进去一部分内存却已被提交，读侧取回的可能是残缺内容。软件应从自己记录的提交点重新发指令，而不是继续往环里追加；
+4. 写 SCHED `0x00` 清 fault。
+
 ---
 
 ## 17. 软件接口建议
@@ -571,6 +622,9 @@ void queen_signal_event(unsigned group, uint32_t mask, bool set);
 void queen_trace(unsigned endpoint, uint32_t tag);
 void queen_poll_eq(uint32_t address, uint32_t expected);
 void queen_atomic_rmw(uint32_t address, uint32_t operand, unsigned op);
+
+// 内存队列配置：只能走 QWR1 endpoint=SCHED，且必须在该队列发第一条指令之前完成
+void queen_queue_config(unsigned endpoint, uint32_t base, uint32_t cap);
 
 ```
 
@@ -609,7 +663,7 @@ void queen_atomic_rmw(uint32_t address, uint32_t operand, unsigned op);
 21. 验证 `SIGNAL_TIMELINE` 显式回退被抑制更新并报 fault（kind=2、code=timeline ID），同拍硬件自增仍生效。
 22. 验证 `TRACE_TAG` 在派发口消费当拍从对应 trace 端口吐出一条 `swTag=rs1`、`hwTag=0` 的记录，不停等派发通路，也不出现在设备命令流上；三端点同拍各一条时都不丢。
 23. 验证 Queen 不产生任何完成通知 pulse：fence/wait 完成、RUN 完成均无 CPU 可见事件，设备中断是唯一的单引擎完成通路。
-24. 验证 `POLL_EQ` 阻塞 SCHED 派发点直到读值相等、失配后等满 `POLL_INTERVAL` 才重读；`ATOMIC_RMW` 发出即放行、最多 `memDepth` 笔在途、按序响应保证它先于其后的 `POLL_EQ` 落地；两者均不产生 CPU 可见完成通知。
+24. 验证 `POLL_EQ` 阻塞 SCHED 派发点直到读值相等、失配后等满 `POLL_INTERVAL` 才重读；`ATOMIC_RMW` 发出即放行、最多 `memInflightDepth` 笔在途、按序响应保证它先于其后的 `POLL_EQ` 落地；两者均不产生 CPU 可见完成通知。
 25. 验证设备写非法地址经 `wrErr` 进入 Queen fault（kind=1），同拍与 completion 错误竞争时按固定优先级取一条。
 26. 验证 fault 只保留最新一条、`faultIrq` 电平保持到软件写 SCHED `0x00`、同拍新错误优先于清除。
 27. 验证 `RUN` 关闭配置组并启动设备：`RUN` 之前设备不得执行，`RUN` 之后的 `QWR` 不得修改已启动配置。
@@ -621,3 +675,7 @@ void queen_atomic_rmw(uint32_t address, uint32_t operand, unsigned op);
 33. 验证两侧四相握手：`req` 拉起后必须等 `ack` 拉起才落下，`ack` 再随 `req` 落下；设备侧两路 `flushReq/flushAck` 都走完才进入排空。
 34. 验证 flush 期间前端接受并丢弃（合法指令照常 fire、不入队、不派发），在途与新收 `QRD` 一律以 `asyncRd` 回 `data=0xdeadbeef`（`rd=x0` 不回写）、不记 fault，迟到 completion 不置同步状态也不记 fault。
 35. 验证 `flushAck` 只在内部全排空、两设备 `deviceIdle` 且连续 `flushQuietCycles` 拍无扰动后拉起；静默窗内 CPU 再发指令须重新计数；`flushReq` 有效期间 Queen 全程停在 flush 态（`idle=0`、新 QRD 仍回 dummy）；完成后 event/timeline/fault/openGroup 清零而 `POLL_INTERVAL` 保持。
+36. 验证内存队列的配置顺序：先写 `Q_BASE_*`/`Q_CAP_*` 再发该端点第一条指令；未配置（复位值 0）时该端点 ready 恒为 0、指令不丢不报；配置非法时报 kind=5/code 1 且该队列不发任何总线请求。
+37. 验证提交边界：既无 `RUN` 也无 `QRD` 的队列项永不被取指派发；含边界的项在写响应返回后才提交，边界之前的项一并提交；读侧不取未提交段。
+38. 验证写侧应答即退休：GEMM/DMA 指令在写侧收下当拍即应答；写内存阶段的总线错误报 kind=5/code 0（endpoint 0=GEMM 队列、1=DMA 队列），软件按 16.3 的流程 flush 并重新提交。
+39. 验证 `POLL_EQ`/`ATOMIC_RMW` 在共享内存主接口上严格优先于两条队列的写侧与取指，且无硬件保底；软件侧按 13 章的下限约定设置 `POLL_INTERVAL` 后，队列取指不被饿死。

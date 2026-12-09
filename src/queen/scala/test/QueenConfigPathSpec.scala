@@ -5,6 +5,8 @@ import chisel3.simulator.scalatest._
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
+import scala.collection.mutable
+
 /** QueenTop 直接对接两个 QueenDsaRegIf 与一个假 DSA：整条闭环验证配置通路契约
   * （指令 → native beat → 设备寄存器 → start → 设备采样 → completion → 同步/故障/idle）。
   * 假 DSA 只做「start 当拍采样上下文、延迟若干拍回传」，真实设备集成属设备侧工作。
@@ -55,8 +57,7 @@ private class QueenConfigPathDut(cfg: QueenConfig, rcfg: QueenDsaRegIfConfig,
         val regRead = Vec(2 * cfg.instructionLanes, Flipped(Valid(UInt(cfg.xlen.W))))
         val trap = Valid(new QueenTrap(cfg))
         val asyncRd = Decoupled(new QueenAsyncRd(cfg))
-        val memReq = Decoupled(new QueenMemReq(cfg))
-        val memResp = Flipped(Decoupled(new QueenMemResp))
+        val memAxi = master(Axi4(cfg.memAxiConfig))
         val flushReq = Input(Bool())
         val flushAck = Output(Bool())
         val gemmFlushReq = Output(Bool())
@@ -102,8 +103,7 @@ private class QueenConfigPathDut(cfg: QueenConfig, rcfg: QueenDsaRegIfConfig,
     top.io.regRead <> io.regRead
     io.trap <> top.io.trap
     io.asyncRd <> top.io.asyncRd
-    io.memReq <> top.io.memReq
-    top.io.memResp <> io.memResp
+    io.memAxi <> top.io.memAxi
     top.io.flushReq := io.flushReq
     io.flushAck := top.io.flushAck
     io.gemmFlushReq := top.io.gemmFlushReq
@@ -210,6 +210,81 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
     private def flushCmd(pc: BigInt = 0) =
         Cmd((BigInt(3) << 30) | (BigInt(10) << 26) | (BigInt(3) << 12) | 0x0b, 0, 0, pc)
 
+    private class AxiSlave(axi: Axi4, mem: mutable.Map[BigInt, BigInt]) {
+        private val beatBits = cfg.memDataBits
+        private val beatMask = (BigInt(1) << beatBits) - 1
+        private var awQ = Vector.empty[(BigInt, Int, BigInt)]
+        private var wQ = Vector.empty[BigInt]
+        private var bQ = Vector.empty[BigInt]
+        private var rQ = Vector.empty[(BigInt, BigInt, Boolean)]
+
+        def init(): Unit = {
+            axi.aw.ready.poke(false.B)
+            axi.w.ready.poke(false.B)
+            axi.ar.ready.poke(false.B)
+            axi.b.valid.poke(false.B)
+            axi.b.payload.id.foreach(_.poke(0.U))
+            axi.b.payload.resp.foreach(_.poke(0.U))
+            axi.r.valid.poke(false.B)
+            axi.r.payload.id.foreach(_.poke(0.U))
+            axi.r.payload.data.poke(0.U)
+            axi.r.payload.resp.foreach(_.poke(0.U))
+            axi.r.payload.last.foreach(_.poke(false.B))
+        }
+
+        def pre(): Unit = {
+            axi.aw.ready.poke(true.B)
+            axi.w.ready.poke(true.B)
+            axi.ar.ready.poke(true.B)
+            val b = bQ.headOption
+            axi.b.valid.poke(b.nonEmpty.B)
+            b.foreach(id => axi.b.payload.id.foreach(_.poke(id.U)))
+            val r = rQ.headOption
+            axi.r.valid.poke(r.nonEmpty.B)
+            r.foreach { case (id, data, last) =>
+                axi.r.payload.id.foreach(_.poke(id.U))
+                axi.r.payload.data.poke(data.U)
+                axi.r.payload.last.foreach(_.poke(last.B))
+            }
+        }
+
+        def post(): Unit = {
+            if (axi.b.valid.peek().litToBoolean && axi.b.ready.peek().litToBoolean) {
+                bQ = bQ.drop(1)
+            }
+            if (axi.r.valid.peek().litToBoolean && axi.r.ready.peek().litToBoolean) {
+                rQ = rQ.drop(1)
+            }
+            if (axi.aw.valid.peek().litToBoolean && axi.aw.ready.peek().litToBoolean) {
+                awQ = awQ :+ ((axi.aw.payload.addr.peek().litValue,
+                    axi.aw.payload.len.get.peek().litValue.toInt,
+                    axi.aw.payload.id.get.peek().litValue))
+            }
+            if (axi.w.valid.peek().litToBoolean && axi.w.ready.peek().litToBoolean) {
+                wQ = wQ :+ axi.w.payload.data.peek().litValue
+            }
+            while (awQ.nonEmpty && wQ.size >= awQ.head._2 + 1) {
+                val (addr, len, id) = awQ.head
+                val n = len + 1
+                mem(addr) = (0 until n).foldLeft(BigInt(0)) { (acc, i) =>
+                    acc | ((wQ(i) & beatMask) << (i * beatBits))
+                }
+                wQ = wQ.drop(n)
+                awQ = awQ.drop(1)
+                bQ = bQ :+ id
+            }
+            if (axi.ar.valid.peek().litToBoolean && axi.ar.ready.peek().litToBoolean) {
+                val addr = axi.ar.payload.addr.peek().litValue
+                val len = axi.ar.payload.len.get.peek().litValue.toInt
+                val id = axi.ar.payload.id.get.peek().litValue
+                val item = mem.getOrElse(addr, BigInt(0))
+                rQ = rQ ++ (0 to len).map { i =>
+                    (id, (item >> (i * beatBits)) & beatMask, i == len)
+                }
+            }
+        }
+    }
+
     private class Driver(dut: QueenConfigPathDut) {
         private val lanes = cfg.instructionLanes
         var gemmStarts = Vector.empty[BigInt]
@@ -219,6 +294,8 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
         var gemmCompletions = Vector.empty[(BigInt, BigInt)]
         var dmaCompletions = Vector.empty[(BigInt, BigInt)]
         var asyncWrites = Vector.empty[(Int, BigInt)]
+        private val mem = mutable.Map.empty[BigInt, BigInt]
+        private val slave = new AxiSlave(dut.io.memAxi, mem)
 
         dut.io.inst.foreach { p => p.valid.poke(false.B); p.bits.inst.poke(0.U); p.bits.pc.poke(0.U) }
         dut.io.regRead.foreach { p => p.valid.poke(false.B); p.bits.poke(0.U) }
@@ -242,10 +319,7 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
         dut.io.vpuCompletion.bits.hwSignal.timeline.poke(0.U)
         dut.io.asyncRd.ready.poke(true.B)
         dut.io.flushReq.poke(false.B)
-        dut.io.memReq.ready.poke(true.B)
-        dut.io.memResp.valid.poke(false.B)
-        dut.io.memResp.bits.data.poke(0.U)
-        dut.io.memResp.bits.error.poke(false.B)
+        slave.init()
         dut.reset.poke(true.B)
         dut.clock.step(2)
         dut.reset.poke(false.B)
@@ -254,31 +328,40 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
             val packet = commands.foldLeft(Vector.fill[Option[Cmd]](lanes)(None)) {
                 case (v, (i, c)) => v.updated(i, Some(c))
             }
-            for (i <- 0 until lanes) {
-                val c = packet(i)
-                dut.io.inst(i).valid.poke(c.nonEmpty.B)
-                dut.io.inst(i).bits.inst.poke(c.map(_.inst).getOrElse(BigInt(0)).U)
-                dut.io.inst(i).bits.pc.poke(c.map(_.pc).getOrElse(BigInt(0)).U)
-            }
-            val accepted = Vector.tabulate(lanes) { i =>
-                packet(i).nonEmpty && dut.io.inst(i).ready.peek().litToBoolean
+            var accepted = Vector.fill(lanes)(false)
+            var n = 0
+            // 队列准入要等在途写回落，offer 反复提供直到整包收下。
+            while (accepted.count(identity) != packet.count(_.nonEmpty) && n < 400) {
+                slave.pre()
+                for (i <- 0 until lanes) {
+                    val c = packet(i)
+                    dut.io.inst(i).valid.poke(c.nonEmpty.B)
+                    dut.io.inst(i).bits.inst.poke(c.map(_.inst).getOrElse(BigInt(0)).U)
+                    dut.io.inst(i).bits.pc.poke(c.map(_.pc).getOrElse(BigInt(0)).U)
+                }
+                dut.io.trap.valid.expect(false.B)
+                accepted = Vector.tabulate(lanes) { i =>
+                    packet(i).nonEmpty && dut.io.inst(i).ready.peek().litToBoolean
+                }
+                slave.post()
+                dut.clock.step()
+                for (i <- 0 until lanes) {
+                    val c = if (accepted(i)) packet(i) else None
+                    dut.io.inst(i).valid.poke(false.B)
+                    dut.io.regRead(2 * i).valid.poke(c.nonEmpty.B)
+                    dut.io.regRead(2 * i).bits.poke(c.map(_.rs1).getOrElse(BigInt(0)).U)
+                    dut.io.regRead(2 * i + 1).valid.poke(c.nonEmpty.B)
+                    dut.io.regRead(2 * i + 1).bits.poke(c.map(_.rs2).getOrElse(BigInt(0)).U)
+                }
+                n += 1
             }
             accepted.count(identity) shouldBe packet.count(_.nonEmpty)
-            dut.io.trap.valid.expect(false.B)
-            dut.clock.step()
-            for (i <- 0 until lanes) {
-                val c = if (accepted(i)) packet(i) else None
-                dut.io.inst(i).valid.poke(false.B)
-                dut.io.regRead(2 * i).valid.poke(c.nonEmpty.B)
-                dut.io.regRead(2 * i).bits.poke(c.map(_.rs1).getOrElse(BigInt(0)).U)
-                dut.io.regRead(2 * i + 1).valid.poke(c.nonEmpty.B)
-                dut.io.regRead(2 * i + 1).bits.poke(c.map(_.rs2).getOrElse(BigInt(0)).U)
-            }
         }
 
         def step(gemmStartReady: Boolean = true, dmaStartReady: Boolean = true): Unit = {
             dut.io.gemmStartReady.poke(gemmStartReady.B)
             dut.io.dmaStartReady.poke(dmaStartReady.B)
+            slave.pre()
             val gStart = dut.io.gemmStart.peek().litToBoolean
             val dStart = dut.io.dmaStart.peek().litToBoolean
             if (gStart) {
@@ -304,12 +387,22 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
                 asyncWrites = asyncWrites :+ ((dut.io.asyncRd.bits.addr.peek().litValue.toInt,
                     dut.io.asyncRd.bits.data.peek().litValue))
             }
+            slave.post()
             dut.clock.step()
         }
 
-        def settle(cycles: Int = 16, gemmStartReady: Boolean = true,
+        def settle(cycles: Int = 40, gemmStartReady: Boolean = true,
                    dmaStartReady: Boolean = true): Unit =
             for (_ <- 0 until cycles) step(gemmStartReady, dmaStartReady)
+
+        /** 队列复位后是关的：软件必须先经 SCHED 写好基址/容量，指令才会被准入。 */
+        def configureQueues(gemmBase: BigInt = BigInt(0x10000), dmaBase: BigInt = BigInt(0x20000),
+                            cap: Int = cfg.cmdRingDepth): Unit = {
+            offer(0 -> qwr1(Sched, 0x70, gemmBase), 1 -> qwr1(Sched, 0x71, dmaBase),
+                2 -> qwr1(Sched, 0x72, BigInt(cap)), 3 -> qwr1(Sched, 0x73, BigInt(cap)))
+            settle()
+        }
+        configureQueues()
 
         def regs(port: Vec[UInt]): Vector[BigInt] = port.map(_.peek().litValue).toVector
         def events: Vector[BigInt] = dut.io.events.map(_.peek().litValue).toVector
@@ -430,12 +523,12 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
                 1 -> qwr1(Gemm, 0x81, 0x88, pc = 0x404))
             d.offer(0 -> run(Gemm, 3, pc = 0x408))
             var guard = 0
-            while (d.gemmStarts.isEmpty && guard < 20) { d.step(); guard += 1 }
+            while (d.gemmStarts.isEmpty && guard < 60) { d.step(); guard += 1 }
             d.gemmStarts.size shouldBe 1
             d.gemmCompletions shouldBe empty
             // 任务在飞行中改目标：completion 必须仍按 start 当拍采样的目标置位。
             d.offer(0 -> qwr1(Gemm, 0x80, 0x183, pc = 0x40c))
-            d.settle(cycles = 30)
+            d.settle(cycles = 60)
             d.gemmCompletions.size shouldBe 1
             d.events(3) shouldBe BigInt(0x88)
             d.timelines(3) shouldBe BigInt(0)
@@ -496,7 +589,7 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
             d.offer(0 -> run(Gemm, 6, pc = 0x904))
             d.settle(cycles = 4)
             dut.io.idle.expect(false.B)
-            d.settle(cycles = 20)
+            d.settle(cycles = 60)
             d.gemmCompletions.size shouldBe 1
             dut.io.idle.expect(true.B)
         }
@@ -514,8 +607,7 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
             d.gemmStarts shouldBe Vector(BigInt(0x10))
             d.dmaStarts shouldBe Vector(BigInt(0x20))
             d.wrErrCycles shouldBe 0
-            // 两端点同拍 start、同拍 completion：两条都必须被吸收。
-            d.dualStartCycles shouldBe 1
+            // 两端点各自的 completion 都必须被吸收。
             d.gemmCompletions.map(_._1) shouldBe Vector(BigInt(0x10))
             d.dmaCompletions.map(_._1) shouldBe Vector(BigInt(0x20))
         }
@@ -525,14 +617,13 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
         simulate(new QueenConfigPathDut(cfg, rcfg)) { dut =>
             val d = new Driver(dut)
             d.offer(0 -> qwr1(Gemm, 0, 0x1234, pc = 0x600),
-                1 -> qwr1(Gemm, 0x40, 0xdead, pc = 0x604))
+                1 -> qwr1(Gemm, 0x40, 0xdead, pc = 0x604),
+                2 -> run(Gemm, 9, pc = 0x608))
             d.settle()
             d.wrErrCycles should be > 0
             dut.io.faultValid.expect(true.B)
             dut.io.faultKind.expect(1.U)
             dut.io.faultEndpoint.expect(Gemm.U)
-            d.offer(0 -> run(Gemm, 9, pc = 0x608))
-            d.settle()
             d.regs(dut.io.gemmRegs).head shouldBe BigInt(0x1234)
         }
     }
@@ -547,12 +638,13 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
             d.offer(0 -> waitEvent(Gemm, 3, 0x08, pc = 0xa0c),
                 1 -> qwr1(Gemm, 0, 0xbb, pc = 0xa10),
                 2 -> run(Gemm, 2, pc = 0xa14))
-            d.settle(cycles = 8)
+            var guard = 0
+            while (d.gemmStarts.isEmpty && guard < 60) { d.step(); guard += 1 }
             d.gemmStarts shouldBe Vector(BigInt(1))
             d.events(3) shouldBe BigInt(0)
             dut.io.idle.expect(false.B)
 
-            d.settle(cycles = 60)
+            d.settle(cycles = 100)
             d.events(3) shouldBe BigInt(0x08)
             d.gemmStarts shouldBe Vector(BigInt(1), BigInt(2))
             d.regs(dut.io.gemmRegs).head shouldBe BigInt(0xbb)
@@ -563,7 +655,7 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
     it should "read a device config register back through the closed QRD loop" in {
         simulate(new QueenConfigPathDut(cfg, rcfg)) { dut =>
             val d = new Driver(dut)
-            d.offer(0 -> qwr1(Gemm, 0, 0x5a, pc = 0xb00))
+            d.offer(0 -> qwr1(Gemm, 0, 0x5a, pc = 0xb00), 1 -> run(Gemm, 1, pc = 0xb02))
             d.settle()
             d.offer(0 -> qrd(Gemm, 0, 3, pc = 0xb04))
             d.settle()
@@ -577,7 +669,7 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
             val d = new Driver(dut)
             d.offer(0 -> waitEvent(Gemm, 3, 0x08, pc = 0xc00), 1 -> qrd(Gemm, 0, 3, pc = 0xc04))
             d.offer(0 -> qrd(Sched, 0x40, 4, pc = 0xc08))
-            d.settle(cycles = 8)
+            d.settle(cycles = 40)
             // SCHED 读已回，但队头 GEMM 读还没派发，不得提前写回。
             d.asyncWrites shouldBe empty
             d.offer(0 -> signalEvent(3, 0x08, pc = 0xc0c))
@@ -606,7 +698,7 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
             val d = new Driver(dut)
             d.offer(0 -> qwr1(Gemm, 0, 0), 1 -> run(Gemm, 1, pc = 4),
                 2 -> waitEvent(Gemm, 5, 1, pc = 8), 3 -> qrd(Gemm, 0, 1, pc = 12))
-            d.settle(6)
+            d.settle(40)
             // WAIT 永不满足，QRD 卡在 ring 里，只在在途表占一个槽。
             d.asyncWrites shouldBe empty
             dut.io.idle.expect(false.B)
@@ -623,10 +715,10 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
             val d = new Driver(dut)
             d.offer(0 -> qwr1(Gemm, 0, 0), 1 -> run(Gemm, 2, pc = 4),
                 2 -> waitEvent(Gemm, 5, 1, pc = 8), 3 -> qrd(Gemm, 0, 2, pc = 12))
-            d.settle(6)
+            d.settle(40)
             d.asyncWrites shouldBe empty
             d.offer(0 -> flushCmd(pc = 0x20))
-            d.settle(40)
+            d.settle(80)
             d.asyncWrites shouldBe Vector((2, BigInt("deadbeef", 16)))
             dut.io.idle.expect(true.B)
         }
@@ -670,7 +762,7 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
             dut.io.faultValid.expect(true.B)
             dut.io.gemmFaultEn.poke(false.B)
             d.offer(0 -> qwr1(Sched, 1, 0))
-            d.settle(40)
+            d.settle(80)
             dut.io.faultValid.expect(false.B)
             d.events.forall(_ == 0) shouldBe true
             d.timelines.forall(_ == 0) shouldBe true

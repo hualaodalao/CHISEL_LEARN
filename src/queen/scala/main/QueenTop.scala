@@ -29,8 +29,7 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
         val gemmTrace = Valid(new QueenTraceRecord(cfg))
         val dmaTrace = Valid(new QueenTraceRecord(cfg))
         val schedTrace = Valid(new QueenTraceRecord(cfg))
-        val memReq = Decoupled(new QueenMemReq(cfg))
-        val memResp = Flipped(Decoupled(new QueenMemResp))
+        val memAxi = master(Axi4(cfg.memAxiConfig))
         val flushReq = Input(Bool())
         val flushAck = Output(Bool())
         val gemmFlushReq = Output(Bool())
@@ -57,6 +56,7 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     private val sync = Module(new QueenSyncState(cfg))
     private val qrd = Module(new QueenQrdTracker(cfg))
     private val mem = Module(new QueenMemMaster(cfg))
+    private val arb = Module(new QueenMemArbiter(cfg))
     private val flush = Module(new QueenFlushCtrl(cfg.flushQuietCycles))
 
     decoder.io.inst <> io.inst
@@ -65,7 +65,11 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     decoder.io.qrdUsed := qrd.io.used
     qrd.io.alloc := decoder.io.qrdAlloc
     decoder.io.flushing := flush.io.flushing
-    decoder.io.flushStart := flush.io.start
+    decoder.io.qBase := schedCtrl.io.qBase
+    decoder.io.qCap := schedCtrl.io.qCap
+    schedCtrl.io.qWptr := decoder.io.qWptr
+    schedCtrl.io.qRptr := decoder.io.qRptr
+    schedCtrl.io.qState := decoder.io.qState
     qrd.io.markDummy := flush.io.start
     qrd.io.flushing := flush.io.flushing
     io.asyncRd <> qrd.io.asyncRd
@@ -84,8 +88,10 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     io.dmaTrace <> dmaCtrl.io.trace
     io.schedTrace <> schedCtrl.io.trace
     schedCtrl.io.memReq <> mem.io.req
-    io.memReq <> mem.io.memReq
-    mem.io.memResp <> io.memResp
+    arb.io.masters(0) <> mem.io.axi
+    arb.io.masters(1) <> decoder.io.gemmAxi
+    arb.io.masters(2) <> decoder.io.dmaAxi
+    io.memAxi <> arb.io.out
     schedCtrl.io.rdData := mem.io.rdData
     schedCtrl.io.memUsed := mem.io.used
     mem.io.drop := flush.io.flushing
@@ -120,7 +126,7 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     // flush 对 CPU 是异步的：静默窗内任何新指令、迟到 completion 或总线响应都重新计数。
     flush.io.disturb := io.inst.map(_.fire).reduce(_ || _) ||
         io.gemmCompletion.valid || io.dmaCompletion.valid || io.vpuCompletion.valid ||
-        io.memResp.fire
+        io.memAxi.b.fire || io.memAxi.r.fire
 
     // flush 期间到达的 completion 属于旧 context，丢弃，不置同步状态也不记 fault。
     private val gemmCompValid = io.gemmCompletion.valid && !flush.io.flushing
@@ -147,8 +153,11 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     // kind: 0=设备执行错误（code 透传设备私有码）1=配置写非法地址 2=timeline 显式回退
     //       3=polling/atomic 内存错误（code 0=总线错误 1=地址未对齐 2=POLL_EQ 超时）
     //       4=QRD 读错误（设备只回一个 err 位，无更多码，code 恒 0）
+    //       5=指令队列（code 0=队列访存总线错误 1=基址/容量配置非法）
     // endpoint: 0=GEMM 1=DMA 2=VPU 3=SCHED
     private case class FaultSrc(cond: Bool, kind: Int, ep: UInt, code: UInt)
+    // cfgErr 是电平：软件把配置改坏的那一刻报一次，改好之前持续为 1 会让 fault 无法被清除。
+    private val qCfgErrRise = decoder.io.qCfgErr.map(e => e && !RegNext(e, false.B))
     private val srcs = Seq(
         FaultSrc(gemmCompValid && io.gemmCompletion.bits.error, 0, 0.U,
             io.gemmCompletion.bits.code),
@@ -166,7 +175,11 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
         FaultSrc(qrd.io.rdError.valid, 4,
             Mux(qrd.io.rdError.bits === 2.U, 3.U, qrd.io.rdError.bits),
             0.U(cfg.faultCodeWidth.W)),
-        FaultSrc(sync.io.rollback, 2, 3.U, sync.io.rollbackId.pad(cfg.faultCodeWidth)))
+        FaultSrc(sync.io.rollback, 2, 3.U, sync.io.rollbackId.pad(cfg.faultCodeWidth)),
+        FaultSrc(decoder.io.qBusErr(0), 5, 0.U, 0.U(cfg.faultCodeWidth.W)),
+        FaultSrc(decoder.io.qBusErr(1), 5, 1.U, 0.U(cfg.faultCodeWidth.W)),
+        FaultSrc(qCfgErrRise(0), 5, 3.U, 1.U(cfg.faultCodeWidth.W)),
+        FaultSrc(qCfgErrRise(1), 5, 3.U, 1.U(cfg.faultCodeWidth.W)))
     private val sel = VecInit(srcs.map(_.cond))
     private val idx = PriorityEncoder(sel)
     private def field(get: FaultSrc => UInt): UInt =

@@ -56,6 +56,11 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
     private def run(endpoint: Int, rs1: Int = 0, swTag: BigInt = 0): Command =
         control(endpoint, 9, rs1 = rs1, rs2 = swTag, hasRs2 = swTag != 0)
 
+    private def isQwr(c: Command): Boolean = {
+        val funct3 = ((c.inst >> 12) & 7).toInt
+        funct3 == 0 || funct3 == 1
+    }
+
     private def illegalCause(c: Command, gOpen: Boolean, dOpen: Boolean): Int = {
         val inst = c.inst
         val funct3 = ((inst >> 12) & 7).toInt
@@ -88,29 +93,99 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
         else QueenTrapCause.none
     }
 
-    /** 私有命令 FIFO 的软件模型。Queue(useSyncReadMem) 的出口就是 SRAM 自身的输出寄存，
-      * 本拍入队的包次拍即可见，没有额外出口级，故模型就是一个普通队列。 */
-    private class FifoModel(depth: Int) {
-        private val q = mutable.Queue.empty[Vector[Option[Command]]]
-        def used: Int = q.size
-        def head: Option[Vector[Option[Command]]] = q.headOption
-        def isEmpty: Boolean = q.isEmpty
+    /** 队列从口模型：项按 64 字节存放，AW 与 W 配齐后落地并回 B，AR 握手后按拍回 R。
+      * 两条队列共用一张内存表，基址不同故互不干扰。 */
+    private class AxiSlave(axi: Axi4, cfg: QueenConfig, mem: mutable.Map[BigInt, BigInt]) {
+        private val beatBits = cfg.memDataBits
+        private val beatMask = (BigInt(1) << beatBits) - 1
+        private var awQ = Vector.empty[(BigInt, Int, BigInt)]
+        private var wQ = Vector.empty[BigInt]
+        private var bQ = Vector.empty[BigInt]
+        private var rQ = Vector.empty[(BigInt, BigInt, Boolean)]
+        var ready = true
+        var aws = Vector.empty[BigInt]
+        var ars = Vector.empty[BigInt]
 
-        /** 推进一拍并返回本拍是否出队。used 取拍首值，与 RTL 的指针口径一致。 */
-        def step(ready: Boolean, enq: Option[Vector[Option[Command]]]): Boolean = {
-            val consume = q.nonEmpty && ready
-            val enqFire = enq.nonEmpty && q.size < depth
-            if (consume) q.dequeue()
-            if (enqFire) q.enqueue(enq.get)
-            consume
+        def busy: Boolean = awQ.nonEmpty || wQ.nonEmpty || bQ.nonEmpty || rQ.nonEmpty
+
+        def init(): Unit = {
+            axi.aw.ready.poke(false.B)
+            axi.w.ready.poke(false.B)
+            axi.ar.ready.poke(false.B)
+            axi.b.valid.poke(false.B)
+            axi.b.payload.id.foreach(_.poke(0.U))
+            axi.b.payload.resp.foreach(_.poke(0.U))
+            axi.r.valid.poke(false.B)
+            axi.r.payload.id.foreach(_.poke(0.U))
+            axi.r.payload.data.poke(0.U)
+            axi.r.payload.resp.foreach(_.poke(0.U))
+            axi.r.payload.last.foreach(_.poke(false.B))
+        }
+
+        def pre(): Unit = {
+            axi.aw.ready.poke(ready.B)
+            axi.w.ready.poke(ready.B)
+            axi.ar.ready.poke(ready.B)
+            val b = bQ.headOption
+            axi.b.valid.poke(b.nonEmpty.B)
+            b.foreach(id => axi.b.payload.id.foreach(_.poke(id.U)))
+            val r = rQ.headOption
+            axi.r.valid.poke(r.nonEmpty.B)
+            r.foreach { case (id, data, last) =>
+                axi.r.payload.id.foreach(_.poke(id.U))
+                axi.r.payload.data.poke(data.U)
+                axi.r.payload.last.foreach(_.poke(last.B))
+            }
+        }
+
+        def post(): Unit = {
+            if (axi.b.valid.peek().litToBoolean && axi.b.ready.peek().litToBoolean) {
+                bQ = bQ.drop(1)
+            }
+            if (axi.r.valid.peek().litToBoolean && axi.r.ready.peek().litToBoolean) {
+                rQ = rQ.drop(1)
+            }
+            if (axi.aw.valid.peek().litToBoolean && axi.aw.ready.peek().litToBoolean) {
+                val addr = axi.aw.payload.addr.peek().litValue
+                val len = axi.aw.payload.len.get.peek().litValue.toInt
+                val id = axi.aw.payload.id.get.peek().litValue
+                awQ = awQ :+ ((addr, len, id))
+                aws = aws :+ addr
+            }
+            if (axi.w.valid.peek().litToBoolean && axi.w.ready.peek().litToBoolean) {
+                wQ = wQ :+ axi.w.payload.data.peek().litValue
+            }
+            while (awQ.nonEmpty && wQ.size >= awQ.head._2 + 1) {
+                val (addr, len, id) = awQ.head
+                val n = len + 1
+                mem(addr) = (0 until n).foldLeft(BigInt(0)) { (acc, i) =>
+                    acc | ((wQ(i) & beatMask) << (i * beatBits))
+                }
+                wQ = wQ.drop(n)
+                awQ = awQ.drop(1)
+                bQ = bQ :+ id
+            }
+            if (axi.ar.valid.peek().litToBoolean && axi.ar.ready.peek().litToBoolean) {
+                val addr = axi.ar.payload.addr.peek().litValue
+                val len = axi.ar.payload.len.get.peek().litValue.toInt
+                val id = axi.ar.payload.id.get.peek().litValue
+                ars = ars :+ addr
+                val item = mem.getOrElse(addr, BigInt(0))
+                rQ = rQ ++ (0 to len).map { i =>
+                    (id, (item >> (i * beatBits)) & beatMask, i == len)
+                }
+            }
         }
     }
 
     private class Driver(dut: QueenDsaDecoder, cfg: QueenConfig) {
         private val ports = Vector(dut.io.gemm, dut.io.dma, dut.io.scheduler)
         private val endpoints = Vector(0, 1, 3)
-        private val fifoDepth = cfg.cmdRingDepth
-        private val fifos = Vector.fill(2)(new FifoModel(fifoDepth))
+        val base = Vector(BigInt(0x10000), BigInt(0x20000))
+        var cap = cfg.cmdRingDepth
+        val mem = mutable.Map.empty[BigInt, BigInt]
+        val slaves = Vector(new AxiSlave(dut.io.gemmAxi, cfg, mem),
+            new AxiSlave(dut.io.dmaAxi, cfg, mem))
         private val sched = mutable.Queue.empty[Vector[Option[Command]]]
         private var gemmOpen = false
         private var dmaOpen = false
@@ -126,16 +201,27 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
         var trapCount = 0
         var qrdUsed = 0
         var allocs = Vector.empty[(BigInt, Int, Int)]
+        /** 每条队列按程序序应出队的项，以及已经出队到第几项。 */
+        var expect = Vector.fill(2)(Vector.empty[Vector[Option[Command]]])
+        var deqIdx = Vector(0, 0)
 
         dut.io.inst.foreach { p =>
             p.valid.poke(false.B); p.bits.inst.poke(0.U); p.bits.pc.poke(0.U)
         }
         dut.io.regRead.foreach { p => p.valid.poke(false.B); p.bits.poke(0.U) }
         dut.io.qrdUsed.poke(0.U)
+        dut.io.flushing.poke(false.B)
+        for (i <- 0 until 2) {
+            dut.io.qBase(i).poke(base(i).U)
+            dut.io.qCap(i).poke(cap.U)
+        }
         ports.foreach(_.ready.poke(false.B))
+        slaves.foreach(_.init())
         dut.reset.poke(true.B)
         dut.clock.step(2)
         dut.reset.poke(false.B)
+
+        def setCap(): Unit = for (i <- 0 until 2) dut.io.qCap(i).poke(cap.U)
 
         private def maskOf(packet: Vector[Option[Command]], e: Int): Vector[Option[Command]] =
             packet.map(_.filter(_.endpoint == endpoints(e)))
@@ -143,6 +229,16 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
         def offer(commands: (Int, Command)*): Vector[Option[Command]] = {
             require(commands.map(_._1).distinct.size == commands.size)
             commands.foldLeft(empty) { case (lanes, (i, command)) => lanes.updated(i, Some(command)) }
+        }
+
+        /** 队列项只有遇到 RUN/QRD 边界才会提交并被取指；没有边界的项永远不出队。
+          * RUN 必须排在同端点 QWR 之后，否则会因空组被 trap 挡下。 */
+        def seal(packet: Vector[Option[Command]], endpoint: Int): Vector[Option[Command]] = {
+            val lastQwr = packet.lastIndexWhere(_.exists(c => c.endpoint == endpoint && isQwr(c)))
+            require(lastQwr >= 0, "seal: 包里没有同端点 QWR，RUN 会因空组被拒")
+            val lane = ((lastQwr + 1) until packet.length).find(packet(_).isEmpty)
+            require(lane.isDefined, "seal: QWR 之后没有空 lane 放 RUN")
+            packet.updated(lane.get, Some(run(endpoint)))
         }
 
         private var cycleNo = 0
@@ -161,33 +257,30 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
             }
             ports.zip(ready).foreach { case (port, value) => port.ready.poke(value.B) }
             dut.io.qrdUsed.poke(qrdUsed.U)
-
-            val gemmHead = fifos(0).head
-            val dmaHead = fifos(1).head
-            val schedHead = sched.headOption
-            val heads = Vector(gemmHead, dmaHead, schedHead)
-            val presenting = heads.map(_.exists(_.exists(_.nonEmpty)))
-            lastPresented = presenting
+            slaves.foreach(_.pre())
 
             for (e <- 0 until 3) {
                 val port = ports(e)
-                port.valid.expect(presenting(e).B)
-                heads(e).filter(_ => presenting(e)).foreach { packet =>
-                    packet.zip(port.bits).zipWithIndex.foreach { case ((command, lane), i) =>
-                        val actual = (lane.bits.inst.peek().litValue,
-                            lane.bits.rs1.peek().litValue, lane.bits.rs2.peek().litValue)
-                        withClue(s"cycle=$cycleNo port=$e lane=$i " +
-                            s"expected=${command.map(_.payload)} actual=$actual ") {
-                            lane.valid.peek().litToBoolean shouldBe command.nonEmpty
-                            command.foreach(c => actual shouldBe c.payload)
-                        }
-                    }
-                }
+                val head = if (e == 2) sched.headOption else expect(e).lift(deqIdx(e))
                 val snapshot = port.bits.map { lane =>
                     (lane.valid.peek().litToBoolean, lane.bits.inst.peek().litValue,
                         lane.bits.rs1.peek().litValue, lane.bits.rs2.peek().litValue)
                 }.toVector
-                if (presenting(e) && !ready(e)) {
+                val presenting = port.valid.peek().litToBoolean
+                lastPresented = lastPresented.updated(e, presenting)
+                withClue(s"cycle=$cycleNo port=$e ") {
+                    if (presenting) {
+                        withClue("队头必须是模型里下一项 ") { head.isDefined shouldBe true }
+                        head.get.zip(snapshot).zipWithIndex.foreach { case ((command, lane), i) =>
+                            val actual = (lane._2, lane._3, lane._4)
+                            withClue(s"lane=$i expected=${command.map(_.payload)} actual=$actual ") {
+                                lane._1 shouldBe command.nonEmpty
+                                command.foreach(c => actual shouldBe c.payload)
+                            }
+                        }
+                    }
+                }
+                if (presenting && !ready(e)) {
                     held(e).foreach(previous => snapshot shouldBe previous)
                     held = held.updated(e, Some(snapshot))
                 } else {
@@ -198,19 +291,7 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
                     snapshot.collect { case (true, inst, rs1, rs2) => (inst, rs1, rs2) })
             }
 
-            val schedFire = schedHead.nonEmpty && ready(2)
-            val gemmFire = gemmHead.nonEmpty && ready(0)
-            val dmaFire = dmaHead.nonEmpty && ready(1)
-
-            val pendingGemm = pending.exists(_.exists(_.endpoint == 0))
-            val pendingDma = pending.exists(_.exists(_.endpoint == 1))
-            val pendingSched = pending.exists(_.exists(_.endpoint == 3))
-            val gemmReady = fifos(0).used - (if (gemmFire) 1 else 0) +
-                (if (pendingGemm) 1 else 0) < fifoDepth
-            val dmaReady = fifos(1).used - (if (dmaFire) 1 else 0) +
-                (if (pendingDma) 1 else 0) < fifoDepth
-            val schedNext = sched.size + (if (pendingSched) 1 else 0) - (if (schedFire) 1 else 0)
-            val schedReady = schedNext < 1
+            val fires = Vector(0, 1, 2).map(e => ports(e).valid.peek().litToBoolean && ready(e))
 
             // Legality and openGroup fold in lane order, exactly like the RTL chain.
             val causes = Array.fill(cfg.instructionLanes)(QueenTrapCause.none)
@@ -218,31 +299,38 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
             var gOpen = gemmOpen
             var dOpen = dmaOpen
             var qrdCnt = 0
+            val pendingSched = pending.exists(_.exists(_.endpoint == 3))
+            val schedNext = sched.size + (if (pendingSched) 1 else 0) - (if (fires(2)) 1 else 0)
+            val schedReady = schedNext < 1
             for (i <- 0 until cfg.instructionLanes) {
                 offered(i).foreach { c => causes(i) = illegalCause(c, gOpen, dOpen) }
                 val blocked = (0 to i).exists(j => offered(j).nonEmpty && causes(j) != 0)
                 val isQrd = offered(i).exists(c => ((c.inst >> 12) & 7).toInt == 2)
                 val qrdRoom = qrdUsed + qrdCnt + (if (isQrd) 1 else 0) <= cfg.qrdDepth
-                val canAccept = offered(i).exists { c =>
-                    !blocked && (!isQrd || qrdRoom) && (c.endpoint match {
+                // 队列准入受 itemQ 深度与容量限制，由 DUT 决定；这里只钉住非法/阻塞/QRD 上限。
+                val canAccept = offered(i).nonEmpty && !blocked && (!isQrd || qrdRoom) &&
+                    (offered(i).get.endpoint match {
                         case 3 => schedReady
                         case 2 => false
-                        case 0 => gemmReady
-                        case _ => dmaReady
+                        case _ => true
                     })
-                }
+                val fire = canAccept && dut.io.inst(i).ready.peek().litToBoolean
                 withClue(s"cycle=$cycleNo lane=$i cause=${causes(i)} blocked=$blocked ") {
-                    if (offered(i).nonEmpty) dut.io.inst(i).ready.expect(canAccept.B)
-                    dut.io.qrdAlloc(i).valid.expect((canAccept && isQrd).B)
+                    if (offered(i).nonEmpty && !canAccept) dut.io.inst(i).ready.expect(false.B)
+                    dut.io.qrdAlloc(i).valid.expect((fire && isQrd).B)
                 }
-                accepted(i) = canAccept
-                if (canAccept) {
+                accepted(i) = fire
+                if (fire) {
                     val c = offered(i).get
                     val funct3 = ((c.inst >> 12) & 7).toInt
-                    val isQwr = funct3 == 0 || funct3 == 1
+                    val isQwrInst = funct3 == 0 || funct3 == 1
                     val isRun = funct3 == 3 && ((c.inst >> 26) & 15).toInt == 9
-                    if (c.endpoint == 0) gOpen = if (isQwr) true else if (isRun) false else gOpen
-                    if (c.endpoint == 1) dOpen = if (isQwr) true else if (isRun) false else dOpen
+                    if (c.endpoint == 0) {
+                        gOpen = if (isQwrInst) true else if (isRun) false else gOpen
+                    }
+                    if (c.endpoint == 1) {
+                        dOpen = if (isQwrInst) true else if (isRun) false else dOpen
+                    }
                     if (isQrd) {
                         qrdCnt += 1
                         val exp = (c.pc, ((c.inst >> 7) & 31).toInt,
@@ -270,47 +358,71 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
             }
             if (firstIllegal.nonEmpty) trapCount += 1
 
-            if (gemmFire) {
-                outputCount += gemmHead.get.flatten.size
-                fired = fired.updated(0, fired(0) :+ gemmHead.get)
+            for (e <- 0 until 3) {
+                if (fires(e)) {
+                    val packet = if (e == 2) sched.head else expect(e)(deqIdx(e))
+                    fired = fired.updated(e, fired(e) :+ packet)
+                    outputCount += packet.flatten.size
+                    if (e == 2) sched.dequeue() else deqIdx = deqIdx.updated(e, deqIdx(e) + 1)
+                }
             }
-            if (dmaFire) {
-                outputCount += dmaHead.get.flatten.size
-                fired = fired.updated(1, fired(1) :+ dmaHead.get)
+            if (pending.exists(_.exists(_.endpoint == 0))) {
+                expect = expect.updated(0, expect(0) :+ maskOf(pending, 0))
             }
-            if (schedFire) {
-                outputCount += schedHead.get.flatten.size
-                fired = fired.updated(2, fired(2) :+ schedHead.get)
+            if (pending.exists(_.exists(_.endpoint == 1))) {
+                expect = expect.updated(1, expect(1) :+ maskOf(pending, 1))
             }
-            fifos(0).step(ready(0), if (pendingGemm) Some(maskOf(pending, 0)) else None)
-            fifos(1).step(ready(1), if (pendingDma) Some(maskOf(pending, 1)) else None)
-            if (schedFire) sched.dequeue()
-            if (pendingSched) {
-                sched.enqueue(maskOf(pending, 2))
-            }
+            if (pendingSched) sched.enqueue(maskOf(pending, 2))
             sched.size should be <= 1
+            for (e <- 0 until 2) {
+                withClue(s"cycle=$cycleNo queue=$e ") {
+                    (expect(e).size - deqIdx(e)) should be <= cap
+                }
+            }
             pending = offered.zip(accepted).map { case (command, fire) => if (fire) command else None }
             acceptedCount += accepted.count(identity)
+            slaves.foreach(_.post())
             dut.clock.step()
             accepted.toVector
         }
 
-        def drain(): Unit = {
+        private def busy: Boolean = pending.exists(_.nonEmpty) || sched.nonEmpty ||
+            (0 until 2).exists(e => deqIdx(e) < expect(e).size) || slaves.exists(_.busy)
+
+        def drain(limit: Int = 1000): Unit = {
             var cycles = 0
-            while ((pending.exists(_.nonEmpty) || sched.nonEmpty ||
-                fifos.exists(!_.isEmpty)) && cycles < 400) {
+            while (busy && cycles < limit) {
                 cycle(ready = Vector(true, true, true))
                 cycles += 1
             }
+            cycles should be < limit
             pending.forall(_.isEmpty) shouldBe true
-            fifos.foreach(_.isEmpty shouldBe true)
             sched.isEmpty shouldBe true
+            for (e <- 0 until 2) deqIdx(e) shouldBe expect(e).size
+            slaves.foreach(s => withClue("从口应已排空 ") { s.busy shouldBe false })
+            withClue("idle 应覆盖在途写与在途读 ") {
+                dut.io.idle.peek().litToBoolean shouldBe true
+            }
             outputCount shouldBe acceptedCount
         }
 
-        /** 空转直到端点 e 的出口在本拍 presenting；ready 保持 false，故不消费。
-          * 至少走一拍：上一拍可能刚把旧队头消费掉，lastPresented 仍是旧队头的值。 */
-        def awaitHead(e: Int, limit: Int = 40): Unit = {
+        /** 队列准入不保证一拍收下，反复提供同一个包直到被接受。 */
+        def push(packet: Vector[Option[Command]], ready: Vector[Boolean] = Vector(true, true, true),
+                 limit: Int = 400): Vector[Boolean] = {
+            var accepted = Vector.fill(cfg.instructionLanes)(false)
+            var n = 0
+            while (!accepted.exists(identity) && n < limit) {
+                accepted = cycle(packet, ready)
+                n += 1
+            }
+            withClue(s"push 超过 $limit 拍仍未被接受 ") {
+                accepted.exists(identity) shouldBe true
+            }
+            accepted
+        }
+
+        /** 空转直到端点 e 的出口在本拍 presenting；ready 保持 false，故不消费。 */
+        def awaitHead(e: Int, limit: Int = 200): Unit = {
             var n = 0
             cycle()
             while (!lastPresented(e) && n < limit) { cycle(); n += 1 }
@@ -320,36 +432,39 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
 
     behavior of "QueenDsaDecoder"
 
-    it should "keep sparse lane masks and input batch boundaries in each FIFO slot" in {
-        val cfg = QueenConfig(cmdRingDepth = 3)
+    it should "keep sparse lane masks and input batch boundaries in each queue item" in {
+        val cfg = QueenConfig()
         simulate(new QueenDsaDecoder(cfg)) { dut =>
             val d = new Driver(dut, cfg)
-            d.cycle(d.offer(0 -> write2(0, 1), 3 -> write2(0, 2))) shouldBe
-                Vector(true, false, false, true)
-            d.cycle(d.offer(1 -> write2(0, 3))) shouldBe Vector(false, true, false, false)
-            d.awaitHead(0)
-            d.lastMask(0) shouldBe Vector(true, false, false, true)
-            d.cycle(ready = Vector(true, false, false))
-            d.lastOutput(0).size shouldBe 2
-            d.awaitHead(0)
-            d.lastMask(0) shouldBe Vector(false, true, false, false)
-            d.cycle(ready = Vector(true, false, false))
-            d.lastOutput(0).size shouldBe 1
+            d.push(d.seal(d.offer(0 -> write2(0, 1), 2 -> write2(0, 2)), 0)) shouldBe
+                Vector(true, false, true, true)
+            d.push(d.seal(d.offer(1 -> write2(0, 3)), 0)) shouldBe
+                Vector(false, true, true, false)
             d.drain()
             d.fired(0).map(_.map(_.nonEmpty)) shouldBe Vector(
-                Vector(true, false, false, true), Vector(false, true, false, false))
+                Vector(true, false, true, true), Vector(false, true, true, false))
+            // 两项各占一个槽位，地址按提交序递增。
+            d.slaves(0).aws shouldBe Vector(d.base(0), d.base(0) + 64)
+            d.slaves(0).ars shouldBe Vector(d.base(0), d.base(0) + 64)
         }
     }
 
     it should "pair back-to-back instructions with next-cycle operands on the same lane" in {
-        val cfg = QueenConfig(cmdRingDepth = 2)
+        val cfg = QueenConfig()
         simulate(new QueenDsaDecoder(cfg)) { dut =>
             val d = new Driver(dut, cfg)
             for ((endpoint, index) <- Vector(0, 1, 3, 0, 1, 3).zipWithIndex) {
-                d.cycle(d.offer(2 -> write2(endpoint, 100 + index)), Vector(true, true, true)) shouldBe
-                    Vector(false, false, true, false)
+                val packet = d.offer(2 -> write2(endpoint, 100 + index))
+                if (endpoint == 3) {
+                    d.push(packet) shouldBe Vector(false, false, true, false)
+                } else {
+                    d.push(d.seal(packet, endpoint)) shouldBe Vector(false, false, true, true)
+                }
             }
             d.drain()
+            d.fired(0).map(_.flatten.size) shouldBe Vector(2, 2)
+            d.fired(1).map(_.flatten.size) shouldBe Vector(2, 2)
+            d.fired(2).map(_.flatten.size) shouldBe Vector(1, 1)
         }
     }
 
@@ -358,44 +473,63 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
         simulate(new QueenDsaDecoder(cfg)) { dut =>
             val d = new Driver(dut, cfg)
             for ((endpoint, tag) <- Vector(0 -> 0, 1 -> 100, 3 -> 200)) {
-                d.cycle(d.offer((0 until 4).map(i => i -> write2(endpoint, tag + i)): _*)) shouldBe
-                    Vector(true, true, true, true)
+                val packet = d.offer((0 until 3).map(i => i -> write2(endpoint, tag + i)): _*)
+                if (endpoint == 3) {
+                    d.push(packet) shouldBe Vector(true, true, true, false)
+                } else {
+                    d.push(d.seal(packet, endpoint)) shouldBe Vector(true, true, true, true)
+                }
             }
-            d.cycle()
-            d.cycle()
             d.drain()
             d.fired.map(_.size) shouldBe Vector(1, 1, 1)
-            d.fired.foreach(_.head.flatten.size shouldBe 4)
+            d.fired(0).head.flatten.size shouldBe 4
+            d.fired(1).head.flatten.size shouldBe 4
+            d.fired(2).head.flatten.size shouldBe 3
         }
     }
 
-    it should "pack a whole batch into one slot and keep DMA/SCHED flowing while GEMM is full" in {
-        val cfg = QueenConfig(cmdRingDepth = 2)
+    it should "keep DMA and SCHED flowing while the GEMM queue is full" in {
+        val cfg = QueenConfig(cmdRingDepth = 4)
         simulate(new QueenDsaDecoder(cfg)) { dut =>
             val d = new Driver(dut, cfg)
-            d.cycle(d.offer((0 until 4).map(i => i -> write2(0, i)): _*)) shouldBe Vector.fill(4)(true)
-            d.cycle(d.offer((0 until 4).map(i => i -> write2(0, 10 + i)): _*)) shouldBe Vector.fill(4)(true)
-            // GEMM 两条占满深度 2；DMA 与 SCHED 各持自己的容量，不受影响。
-            d.cycle(d.offer(0 -> write2(0, 20), 1 -> write2(1, 30), 3 -> write2(3, 40))) shouldBe
-                Vector(false, true, false, true)
+            d.cap = 2
+            d.setCap()
+            var blocked = false
+            var n = 0
+            while (!blocked && n < 40) {
+                val packet = d.offer((0 until 3).map(i => i -> write2(0, n * 4 + i)): _*)
+                blocked = !d.cycle(d.seal(packet, 0), Vector(false, false, false))(0)
+                n += 1
+            }
+            blocked shouldBe true
+            // GEMM 队列满只钉住自己：DMA 与 SCHED 仍各按自己的容量放行。
+            d.cycle(d.offer(0 -> write2(0, 20), 1 -> write2(1, 30), 2 -> run(1),
+                3 -> write2(3, 40)), Vector(false, false, false)) shouldBe
+                Vector(false, true, true, true)
             d.drain()
-            d.fired(0).map(_.flatten.size) shouldBe Vector(4, 4)
+            d.fired(1).map(_.flatten.size) shouldBe Vector(2)
         }
     }
 
     it should "keep GEMM flowing while DMA is backpressured" in {
-        val cfg = QueenConfig(cmdRingDepth = 4)
+        val cfg = QueenConfig()
         simulate(new QueenDsaDecoder(cfg)) { dut =>
             val d = new Driver(dut, cfg)
-            d.cycle(d.offer(0 -> write2(1, 1))) shouldBe Vector(true, false, false, false)
-            d.cycle(d.offer(0 -> write2(0, 2))) shouldBe Vector(true, false, false, false)
-            d.cycle(d.offer(0 -> write2(1, 3))) shouldBe Vector(true, false, false, false)
+            val holdDma = Vector(true, false, false)
+            d.push(d.seal(d.offer(0 -> write2(1, 1)), 1), holdDma)
+            d.push(d.seal(d.offer(0 -> write2(0, 2)), 0), holdDma)
+            d.push(d.seal(d.offer(0 -> write2(1, 3)), 1), holdDma)
+            d.push(d.seal(d.offer(0 -> write2(0, 4)), 0), holdDma)
             // DMA 一直不 ready，GEMM 仍须排空自己的队列。
-            for (_ <- 0 until 12) d.cycle(ready = Vector(true, false, false))
-            d.fired(0).map(_.flatten.size) shouldBe Vector(1)
+            var n = 0
+            while (d.fired(0).isEmpty && n < 200) {
+                d.cycle(ready = holdDma)
+                n += 1
+            }
+            d.fired(0).map(_.flatten.size) shouldBe Vector(2)
             d.fired(1) shouldBe empty
             d.drain()
-            d.fired(1).map(_.flatten.size) shouldBe Vector(1, 1)
+            d.fired(1).map(_.flatten.size) shouldBe Vector(2, 2)
         }
     }
 
@@ -403,19 +537,18 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
         val cfg = QueenConfig()
         simulate(new QueenDsaDecoder(cfg)) { dut =>
             val d = new Driver(dut, cfg)
-            d.cycle(d.offer(3 -> write2(0, 1))) shouldBe Vector(false, false, false, true)
-            d.cycle(d.offer(0 -> write2(0, 2), 2 -> write2(0, 3), 3 -> write2(0, 4))) shouldBe
+            d.push(d.seal(d.offer(0 -> write2(0, 1), 2 -> write2(0, 2)), 0)) shouldBe
                 Vector(true, false, true, true)
             d.awaitHead(0)
-            d.lastOutput(0).size shouldBe 1
+            d.lastOutput(0).size shouldBe 3
             val heldMask = d.lastMask(0)
+            // 出口被钉住时新命令照常入队。
+            d.push(d.seal(d.offer(0 -> write2(0, 3)), 0), Vector(false, false, false)) shouldBe
+                Vector(true, true, false, false)
             d.cycle()
             d.lastMask(0) shouldBe heldMask
-            d.cycle(ready = Vector(true, false, false))
-            d.awaitHead(0)
-            d.lastOutput(0).size shouldBe 3
             d.drain()
-            d.fired(0).map(_.flatten.size) shouldBe Vector(1, 3)
+            d.fired(0).map(_.flatten.size) shouldBe Vector(3, 2)
         }
     }
 
@@ -443,10 +576,15 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
             var index = 0
             var cycles = 0
             // Back-to-back SCHED commands need a retry because the scheduler stage holds one entry.
-            while (index < commands.length && cycles < 200) {
-                val accepted = d.cycle(d.offer((index % 4) -> commands(index)), Vector(true, true, true))
-                accepted.count(identity) should be <= 1
-                if (accepted.exists(identity)) index += 1
+            while (index < commands.length && cycles < 800) {
+                val c = commands(index)
+                var packet = d.offer(1 -> c)
+                // 队列项要带提交边界：lane 0 先放一条 QWR2，lane 3 收一条 RUN。
+                if (c.endpoint != 3) {
+                    packet = packet.updated(0, Some(write2(c.endpoint, 0x7f)))
+                        .updated(3, Some(run(c.endpoint)))
+                }
+                if (d.cycle(packet, Vector(true, true, true)).exists(identity)) index += 1
                 cycles += 1
             }
             index shouldBe commands.length
@@ -459,11 +597,13 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
         val cfg = QueenConfig()
         simulate(new QueenDsaDecoder(cfg)) { dut =>
             val d = new Driver(dut, cfg)
-            d.cycle(d.offer(0 -> write2(0, 1), 1 -> Command(0x0c, pc = BigInt("1000", 16)),
-                2 -> write2(0, 2))) shouldBe Vector(true, false, false, false)
+            d.cycle(d.offer(0 -> write2(0, 1), 1 -> run(0),
+                2 -> Command(0x0c, pc = BigInt("1000", 16)), 3 -> write2(0, 2))) shouldBe
+                Vector(true, true, false, false)
             d.cycle(d.offer(0 -> Command(qctrl(3, 0), pc = BigInt("2000", 16)),
                 1 -> Command(0x0c, pc = BigInt("3000", 16)))) shouldBe Vector(false, false, false, false)
-            d.cycle(d.offer(0 -> write2(0, 3))) shouldBe Vector(true, false, false, false)
+            d.cycle(d.offer(0 -> write2(0, 3), 1 -> write2(0, 4), 2 -> run(0))) shouldBe
+                Vector(true, true, true, false)
             d.trapCount shouldBe 2
             d.drain()
         }
@@ -528,52 +668,72 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
         val cfg = QueenConfig()
         simulate(new QueenDsaDecoder(cfg)) { dut =>
             val d = new Driver(dut, cfg)
+            // 空组里的 RUN 仍然非法。
             d.cycle(d.offer(0 -> run(0)), Vector(true, true, true)) shouldBe
                 Vector(false, false, false, false)
-            d.cycle(d.offer(0 -> write2(0, 1)), Vector(true, true, true)) shouldBe
-                Vector(true, false, false, false)
-            d.cycle(d.offer(0 -> run(0, rs1 = 0x12)), Vector(true, true, true)) shouldBe
-                Vector(true, false, false, false)
+            d.push(d.offer(0 -> write2(0, 1), 1 -> run(0))) shouldBe
+                Vector(true, true, false, false)
+            d.push(d.offer(0 -> write2(0, 2), 1 -> run(0, rs1 = 0x12))) shouldBe
+                Vector(true, true, false, false)
+            // 上一条 RUN 关掉了 GEMM 的组。
             d.cycle(d.offer(0 -> run(0)), Vector(true, true, true)) shouldBe
                 Vector(false, false, false, false)
-            // GEMM closing its group does not open DMA's.
+            // GEMM 关组不影响 DMA 的组。
             d.cycle(d.offer(0 -> run(1)), Vector(true, true, true)) shouldBe
                 Vector(false, false, false, false)
-            d.cycle(d.offer(0 -> write2(1, 2), 1 -> run(1, rs1 = 0x34)),
-                Vector(true, true, true)) shouldBe Vector(true, true, false, false)
-            d.cycle(d.offer(0 -> write2(0, 3), 1 -> run(0, rs1 = 0x56)),
-                Vector(true, true, true)) shouldBe Vector(true, true, false, false)
-            // An illegal lane blocks the QWR behind it, so the RUN still sees an empty group.
-            d.cycle(d.offer(0 -> Command(0x0c), 1 -> write2(0, 4), 2 -> run(0)),
+            d.push(d.offer(0 -> write2(1, 3), 1 -> run(1, rs1 = 0x34))) shouldBe
+                Vector(true, true, false, false)
+            d.push(d.offer(0 -> write2(0, 4), 1 -> run(0, rs1 = 0x56))) shouldBe
+                Vector(true, true, false, false)
+            // 非法 lane 挡住后面的 QWR，RUN 看到的仍是空组。
+            d.cycle(d.offer(0 -> Command(0x0c), 1 -> write2(0, 5), 2 -> run(0)),
                 Vector(true, true, true)) shouldBe Vector(false, false, false, false)
             d.drain()
         }
     }
 
-    for ((lanes, fifoDepth) <- Vector(4 -> 2, 4 -> 3, 4 -> 8, 1 -> 2)) {
-        it should s"match an ordered software FIFO with $lanes lanes and depth $fifoDepth" in {
-            val cfg = QueenConfig(instructionLanes = lanes, cmdRingDepth = fifoDepth)
+    for ((lanes, depth) <- Vector(4 -> 2, 4 -> 3, 4 -> 8, 1 -> 2)) {
+        it should s"match an ordered memory queue model with $lanes lanes and cap $depth" in {
+            val cfg = QueenConfig(instructionLanes = lanes, cmdRingDepth = depth)
             simulate(new QueenDsaDecoder(cfg)) { dut =>
                 val d = new Driver(dut, cfg)
-                val rng = new Random(100 + fifoDepth + lanes)
-                var offered = d.empty
+                d.cap = depth
+                d.setCap()
+                val rng = new Random(100 + depth + lanes)
                 var tag = 1000
-                for (_ <- 0 until 500) {
-                    offered = offered.map { command =>
-                        if (command.isEmpty && rng.nextInt(4) != 0) {
-                            tag += 1
-                            Some(write2(Vector(0, 1, 3)(rng.nextInt(3)), tag))
-                        } else command
+                for (_ <- 0 until 300) {
+                    val endpoint = Vector(0, 1, 3)(rng.nextInt(3))
+                    tag += 1
+                    val packet = if (lanes == 1) {
+                        // 单 lane 装不下 QWR+RUN，用 QRD 充当提交边界。
+                        d.offer(0 -> Command(qrd(endpoint, 0x40, rd = 1)))
+                    } else {
+                        val body = (0 until lanes - 1).map { i =>
+                            if (i == 0 || rng.nextInt(4) != 0) Some(write2(endpoint, tag + i))
+                            else Option.empty[Command]
+                        }.toVector :+ Option.empty[Command]
+                        // lane 0 必是 QWR2，故末尾的 RUN 一定看到已打开的组。
+                        body.updated(lanes - 1,
+                            Some(if (endpoint == 3) write2(3, tag) else run(endpoint)))
                     }
-                    val accepted = d.cycle(offered, Vector.fill(3)(rng.nextBoolean()))
-                    offered = offered.zip(accepted).map { case (command, fire) => if (fire) None else command }
+                    var n = 0
+                    while (!d.cycle(packet, Vector.fill(3)(rng.nextBoolean()))
+                        .exists(identity) && n < 400) n += 1
                 }
                 d.drain()
+                for (e <- 0 until 2) {
+                    d.slaves(e).aws.foreach { addr =>
+                        withClue(s"queue=$e addr=${addr.toString(16)} ") {
+                            ((addr - d.base(e)) % 64) shouldBe BigInt(0)
+                            ((addr - d.base(e)) / 64).toInt should be < depth
+                        }
+                    }
+                }
             }
         }
     }
 
-    it should "reject a command FIFO shallower than two slots" in {
+    it should "reject a command queue shallower than two slots" in {
         an[IllegalArgumentException] should be thrownBy QueenConfig(cmdRingDepth = 1)
         an[IllegalArgumentException] should be thrownBy QueenConfig(cmdRingDepth = 0)
     }
@@ -589,7 +749,7 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
                 readCmd(1, 0x20, 3, 0x108), readCmd(3, 0x6c, 4, 0x10c))
             d.cycle(d.offer(reads.zipWithIndex.map { case (c, i) => i -> c }: _*),
                 Vector(true, true, true)) shouldBe Vector(true, true, false, false)
-            // SCHED 暂存正被上一拍的 SCHED 读占用，故第四条要再等一拍。
+            // SCHED 暂存正被上一拍的 SCHED 读占用，故第三条要再等一拍。
             d.cycle(d.offer(2 -> reads(2)), Vector(true, true, true)) shouldBe
                 Vector(false, false, true, false)
             d.cycle(d.offer(3 -> reads(3)), Vector(true, true, true)) shouldBe
@@ -605,8 +765,8 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
         simulate(new QueenDsaDecoder(cfg)) { dut =>
             val d = new Driver(dut, cfg)
             d.qrdUsed = 2
-            d.cycle(d.offer(0 -> readCmd(0, 0x10, 1, 0x200), 1 -> write2(1, 7)),
-                Vector(true, true, true)) shouldBe Vector(false, true, false, false)
+            d.cycle(d.offer(0 -> readCmd(0, 0x10, 1, 0x200), 1 -> write2(1, 7), 2 -> run(1)),
+                Vector(true, true, true)) shouldBe Vector(false, true, true, false)
             d.allocs shouldBe empty
             d.qrdUsed = 1
             d.cycle(d.offer(0 -> readCmd(0, 0x10, 1, 0x200)), Vector(true, true, true)) shouldBe

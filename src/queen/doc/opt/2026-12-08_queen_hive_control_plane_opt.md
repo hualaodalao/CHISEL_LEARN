@@ -49,8 +49,8 @@
 
 | 编号 | 修改项 | 期次 | 同期依赖 | 状态 | 计划 | 最后更新 | 下一步 / 备注 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
-| Q-2 | QRD 出错也应答，回 `0xdeadbeef`，错误走中断 | P2 | S-2 | 已完成（Queen 侧） | §5.3 | 2026-12-09 | RTL 与 spec 已改，`*Queen*` 167 项全绿；下一步：Score 侧 S-2 需在 coralnpu_google 另行对齐 |
-| Q-3 | 指令队列从片上 FIFO 改为内存队列（按 endpoint 分 GEMM/DMA 两条）；访存口升 AXI4（可选 AXI5 ATOP） | P3 | S-3、S-4（按需） | 进行中 | §5.4 | 2026-12-09 | 阶段 A 起步：utils `useAtop`/`aw.atop` 已加并全仓编译通过；`ATOMIC_SWAP` 已落地；下一步 AXI4 主口前端与 `extAtomic` 双路径 |
+| Q-2 | QRD 出错也应答，回 `0xdeadbeef`，错误走中断 | P2 | S-2 | 已完成（Queen 侧） | §5.3 | 2026-12-09 | RTL 已合入（`73b424a`）；`spec.md`/`queenISA.md` 的读错误写回描述在本轮文档同步中补齐；下一步：Score 侧 S-2 需在 coralnpu_google 另行对齐 |
+| Q-3 | 指令队列从片上 FIFO 改为内存队列（按 endpoint 分 GEMM/DMA 两条）；访存口升 AXI4（可选 AXI5 ATOP） | P3 | S-3、S-4（按需） | 已完成（Queen 侧） | §5.4 | 2026-12-09 | 阶段 A–G 全部落地：`QueenCmdQueueMem` ×2 接入 `QueenDsaDecoder`、`QueenMemArbiter` 三主口两级仲裁、`0x70..0x78` 寄存器与 fault kind=5 code 0/1、QRD 在途表按系统内总数准入（阶段 E）、三份文档同步（阶段 G）；`*Queen*` 187 项全绿。**D-8 越权（`SRC_ALLOW`）暂缓**：`numSources` 与 `QueenIssue.source` 均不存在，`cap = 0` 时队列表现为「不准入」，而非计划中的「丢弃并报 kind=5/code 2」。剩余待落实：§6 C-3（`0x300..0x3FF` 窗口，随 Q-5）、C-7（与 coralnpu_google 的顶层端口对齐） |
 | Q-4 | SCHED 事件区加 APB4 从口，只开放置位 | P4 | 无 | 待实施 | §5.5 | 2026-12-08 | 独立，可随时开工 |
 | Q-5 | 指令按 endpoint 进队列；`POLL_EQ`、`ATOMIC_RMW`、`SIGNAL_*` 的 endpoint 合法性放开 | P3 | S-6 | 待实施 | §5.6 | 2026-12-08 | 依赖 Q-3 的按端点队列；与 S-6 同期 |
 | Q-6 | 循环机制（每轮给参与寄存器加步长再 `RUN`） | P3 | Q-3、Q-5 | 机制 TBD | §5.7 | 2026-12-08 | 另出 `doc/opt/<日期>_queen_loop_mechanism_opt.md`；本文件只保留边界约束 |
@@ -62,7 +62,7 @@
 | # | 决策 | 状态 | 结论 | 落地 | 最后更新 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | D-1 | QRD 出错时 fault 与写回的上报时机 | 已裁定 | 同拍 | §5.3 步骤 3 | 2026-12-08 |
-| D-2 | 队列内存通道形态 | 已裁定 | 内部两条独立通道（WorkerBee/GEMM、ForagerBee/DMA），对外复用**一个**口并内部仲裁；访存口升级为 **AXI4**，outstanding 可配 | §5.4 阶段 A | 2026-12-08 |
+| D-2 | 队列内存通道形态 | 已裁定 | 内部两条独立通道（WorkerBee/GEMM、ForagerBee/DMA），对外复用**一个**口并内部仲裁；访存口升级为 **AXI4**，outstanding 受在途表深度约束（见 D-16） | §5.4 阶段 A | 2026-12-09 |
 | D-3 | 内存访问仲裁 | 已裁定 | 队列内 `POLL_EQ`/`ATOMIC_RMW` 固定优先，其余（写侧、取指）RR；外层两条队列之间 RR | §5.4 阶段 A、§5.6 步骤 3 | 2026-12-08 |
 | D-4 | 队列项粒度 | 已裁定 | 第一阶段整包；后续再优化（仿真显示 4 lane 同时访问场景少） | §5.4 阶段 B 第 6 条 | 2026-12-08 |
 | D-5 | `RUN`/`QRD` 的应答时刻 | 已裁定 | 写侧收下即应答（`inst.fire` 语义不变）；`QRD` 由读侧执行后经 `asyncRd` 应答 | §5.4 阶段 B 第 4 条 | 2026-12-08 |
@@ -76,16 +76,22 @@
 | D-13 | 循环控制寄存器定义 | 已裁定（仅边界） | 循环参数在 Queen 内部窗口**独立成段** `0x320..0x36F`；目标设备地址必须 `< 0x300`；循环体可含 `QWR1`/`QWR2`/`WAIT_*`/`FENCE`/`SIGNAL_*`/`POLL_EQ`/`ATOMIC_RMW`/`TRACE_TAG`/`RUN`，禁止 `QRD`/`FLUSH`。**整体机制 TBD**，见 T-1 | §5.7 | 2026-12-08 |
 | D-14 | `ATOMIC_RMW` 的原子语义 | 已裁定（2026-12-09 修订） | `QueenConfig.extAtomic`：`true` 时访存口带 AXI5 ATOP 直接交外部执行，`false` 时 Queen 自行先读后写；两条路径都支持 `ADD`/`CLR`/`SET`/`SWAP`。**不做 `CAS`**：`ATOMIC_RMW` 只有 `rs1`（地址）与 `rs2`（操作数）两个源寄存器，CAS 的第二个操作数没有来源，故 `aux=2'b11` 定为 `SWAP`（无条件覆盖，AXI5 AtomicSwap），不新增寄存器、不改指令编码 | §5.4 阶段 A 第 6 条 | 2026-12-09 |
 | D-15 | 每队列 poll/循环配置寄存器位置 | 已裁定 | 放在 **Queen 队列侧**实现并拦截（`0x300..0x3FF`），不占用 DSA 设备配置空间、设备侧无需改排布；文档须写明该段由 Queen 占用 | §5.6 步骤 4、§5.7 | 2026-12-08 |
-| D-16 | AXI4 位宽与 outstanding | 已裁定 | 数据位宽默认 256、outstanding 默认 16；`POLL_EQ`/`ATOMIC_RMW` 位宽对不上时走 32 位窄访问 | §5.4 阶段 A 第 4–5 条 | 2026-12-08 |
+| D-16 | AXI4 位宽与 outstanding | 已裁定（2026-12-09 修订） | 数据位宽默认 256（`QueenConfig.memDataBits`）；`POLL_EQ`/`ATOMIC_RMW` 位宽对不上时走 32 位窄访问（`size = 2`、按地址低位给 `strb`）。**不新增 `memOutstanding`**：在途表每槽同时最多一笔总线事务，outstanding 结构性不超过 `memInflightDepth`（默认 8），队列模块接入后由队列侧在途写表另行约束 | §5.4 阶段 A 第 4–5 条 | 2026-12-09 |
 | D-17 | 写侧已 accept 指令写内存失败的恢复 | 已裁定 | 软件接受中断恢复（kind=5/code 0），写入 `queenISA.md` 软件约定 | §5.4 阶段 F 第 5 条 | 2026-12-08 |
+| D-18 | AXI5 ID 与响应退休规则 | 已裁定（2026-12-09） | 读与内部读-改-写固定用 ID 0（靠 AXI「同 ID 按序返回」配对）；每笔在途原子事务用唯一 ID = 在途表槽号 + 1，槽在整笔退休前不复用，故既满足「多笔在途原子不得共用 ID」，也满足「原子 ID 不得与在途非原子事务相同」。响应按 ID 路由回槽位，**退休严格按请求序**；后发的同地址命令要等前一笔同地址事务完成才发；一笔写只要 AW/W 有一个通道已握手，就必须先把另一通道发完（AXI4 要求 W 跟随 AW 顺序） | §5.4 阶段 A 第 7 条 | 2026-12-09 |
+| D-19 | 队列流量的 ID 段 | 已裁定（2026-12-09） | 方案 a：队列的写与取指共用**一个固定 ID = `memInflightDepth + 1`**，与原子 ID 段（`1..memInflightDepth`）及读/内部读-改-写的 ID 0 都不重叠；段内不做逐项唯一 ID、不需要 ID 池，靠同 ID 保序用发出序 FIFO 配对（在途写表因此退化为 FIFO）；`QueenConfig.memIdWidth` 改为 `log2Ceil(memInflightDepth + 2)` | §5.4 阶段 B 第 1、8 条 | 2026-12-09 |
+| D-20 | 队列读侧取指粒度 | 已裁定（2026-12-09） | 第一阶段严格一次一项（2 beat），在途读深度 1，不做预取；是否预取是后续优化项（T-5） | §5.4 阶段 B 第 9 条 | 2026-12-09 |
+| D-21 | poll/atomic 固定优先的防饿死 | 已裁定（2026-12-09） | 严格按 D-3 固定优先，**不加硬件保底**；`POLL_INTERVAL` 下限由软件保证并写入 `queenISA.md`（见 §6 C-8） | §5.4 阶段 B 第 10 条 | 2026-12-09 |
 
 ### 1.3 待定 / 阻塞跟踪
 
 | # | 事项 | 类型 | 状态 | 需要谁 | 下一步 |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | T-1 | Q-6 循环机制整体方案（循环体定位、层数、每层项数、前馈 vs 读回、触发细节、合法性检查、flush 行为、验收点） | 机制 | 机制 TBD | Queen | 单独出行动计划；本文件只保留 D-13 已裁定的边界（§5.7） |
-| T-2 | 队列项紧凑打包（D-4 第二阶段） | 优化 | 暂缓 | Queen | 等真实性能测试数据 |
+| T-2 | 队列项写入内存的格式（当前是粗暴排列：定长 64 字节整包，lane i 占 12 字节 `inst`/`rs1`/`rs2`，偏移 48 处 4 字节 `valid` 掩码，其余保留） | 优化 | 暂缓（TBD） | Queen | 后续优化项：格式紧凑化（D-4 第二阶段）等真实性能测试数据再定；第一阶段按 §5.4 阶段 B 第 6 条实现 |
 | T-3 | AXI5 ATOP 编码与 SoC 支持情况 | 集成 | 已裁定（2026-12-09） | Queen | 按 AXI5 协议实现即可：编码见 §6 C-2；集成时只需核对 SoC 是否透传 `aw_atop` 及信号命名 |
+| T-4 | `POLL_INTERVAL` 下限的 software 约定 | 约定 | 已落实（2026-12-09） | Queen | `queenISA.md` §13 已写明：poll/atomic 严格优先、无硬件保底，`POLL_INTERVAL` 下限由软件按「队列取指可容忍的最长等待」设定 |
+| T-5 | 队列读侧是否预取（预取深度、乱序/顺序退休、flush 时丢弃已预取未消费项） | 优化 | 机制 TBD | Queen | 第一阶段按 D-20 严格一次一项；是否预取留待后续优化，与 T-2 的格式优化一并评估 |
 
 ## 2. 修改项说明（需求与边界）
 
@@ -192,12 +198,12 @@
 
 ## 4. 决策裁定结果（2026-12-08）
 
-来源文档列的 7 项待定与本文追加的 D-1..D-17 已全部裁定。状态与最后更新见 §1.2。
+来源文档列的 7 项待定与本文追加的 D-1..D-21 已全部裁定。状态与最后更新见 §1.2。
 
 | # | 决策 | 裁定 | 落地位置 |
 | :--- | :--- | :--- | :--- |
 | D-1 | QRD 出错时 fault 与写回的上报时机 | 同拍 | §5.3 步骤 3 |
-| D-2 | 队列内存通道形态 | 内部两条独立通道（WorkerBee/GEMM 队列、ForagerBee/DMA 队列），对外复用**一个**口并内部仲裁；访存口升级为 **AXI4**，outstanding 可配 | §5.4 阶段 A |
+| D-2 | 队列内存通道形态 | 内部两条独立通道（WorkerBee/GEMM 队列、ForagerBee/DMA 队列），对外复用**一个**口并内部仲裁；访存口升级为 **AXI4**，outstanding 受在途表深度约束（见 D-16） | §5.4 阶段 A |
 | D-3 | 内存访问仲裁 | 共用口：队列内 `POLL_EQ`/`ATOMIC_RMW` 固定优先，其余（写侧、取指）RR；外层两条队列之间 RR | §5.4 阶段 A、§5.6 步骤 3 |
 | D-4 | 队列项粒度 | 第一阶段整包；后续再优化（仿真显示 4 lane 同时访问场景少） | §5.4 阶段 B 第 6 条 |
 | D-5 | `RUN`/`QRD` 的应答时刻 | 写侧收下即应答（`inst.fire` 语义不变）；`QRD` 由读侧执行后经 `asyncRd` 应答 | §5.4 阶段 B 第 4 条 |
@@ -211,8 +217,12 @@
 | D-13 | 循环控制寄存器定义 | 仅裁定边界：循环参数独立成段 `0x320..0x36F`、目标设备地址 `< 0x300`、循环体指令集范围；**整体机制 TBD**（T-1） | §5.7 |
 | D-14 | `ATOMIC_RMW` 的原子语义 | `QueenConfig.extAtomic`：`true` 时访存口带 AXI5 ATOP 直接交外部执行，`false` 时 Queen 自行先读后写；两条路径都支持 `ADD`/`CLR`/`SET`/`SWAP`。**不做 `CAS`**：`aux=2'b11` 定为 `SWAP`（无条件覆盖，AXI5 AtomicSwap），不新增寄存器、不改指令编码 | §5.4 阶段 A 第 6 条 |
 | D-15 | 每队列 poll/循环配置寄存器位置 | 放在 **Queen 队列侧**实现并拦截（`0x300..0x3FF`），不占用 DSA 设备配置空间、设备侧无需改排布；文档须写明该段由 Queen 占用 | §5.6 步骤 4、§5.7 |
-| D-16 | AXI4 位宽与 outstanding | 数据位宽默认 256、outstanding 默认 16；`POLL_EQ`/`ATOMIC_RMW` 位宽对不上时走 32 位窄访问 | §5.4 阶段 A 第 4–5 条 |
+| D-16 | AXI4 位宽与 outstanding | 数据位宽默认 256；`POLL_EQ`/`ATOMIC_RMW` 走 32 位窄访问；不新增 `memOutstanding`，outstanding 结构性不超过 `memInflightDepth`（在途表每槽同时最多一笔总线事务） | §5.4 阶段 A 第 4–5 条 |
 | D-17 | 写侧已 accept 指令写内存失败的恢复 | 软件接受中断恢复（kind=5/code 0），写入 `queenISA.md` 软件约定 | §5.4 阶段 F 第 5 条 |
+| D-18 | AXI5 ID 与响应退休规则 | 读与内部读-改-写固定 ID 0；每笔在途原子事务用唯一 ID = 在途表槽号 + 1；响应按 ID 路由回槽位、退休严格按请求序；同地址后发者等前笔完成；AW/W 单通道已握手时先补完另一通道 | §5.4 阶段 A 第 7 条 |
+| D-19 | 队列流量的 ID 段 | 队列写与取指共用固定 ID = `memInflightDepth + 1`，与原子 ID 段和 ID 0 都不重叠；不做逐项唯一 ID、不需要 ID 池；`memIdWidth` 改为 `log2Ceil(memInflightDepth + 2)` | §5.4 阶段 B 第 1、8 条 |
+| D-20 | 队列读侧取指粒度 | 第一阶段严格一次一项（2 beat），在途读深度 1，不做预取；是否预取见 T-5 | §5.4 阶段 B 第 9 条 |
+| D-21 | poll/atomic 固定优先的防饿死 | 严格按 D-3 固定优先，不加硬件保底；`POLL_INTERVAL` 下限由软件保证（§6 C-8） | §5.4 阶段 B 第 10 条 |
 
 ## 5. 实施计划
 
@@ -275,30 +285,39 @@
 
 ### 5.4 Q-3 指令队列改为内存队列（P3）
 
-已裁定（D-2..D-6、D-14、D-16）：内部两条独立通道（GEMM/WorkerBee 队列、DMA/ForagerBee 队列），对外复用**一个** AXI4 主口并由内部仲裁；数据位宽默认 256、outstanding 默认 16；第一阶段队列项按整包；`RUN`/`QRD` 应答时刻按 D-5；QRD 槽仍在 accept 时分配；原子语义按 `extAtomic` 走 AXI5 ATOP 或 Queen 内部读-改-写。
+已裁定（D-2..D-6、D-14、D-16、D-18）：内部两条独立通道（GEMM/WorkerBee 队列、DMA/ForagerBee 队列），对外复用**一个** AXI4 主口并由内部仲裁；数据位宽默认 256、outstanding 不超过 `memInflightDepth`（默认 8）；第一阶段队列项按整包；`RUN`/`QRD` 应答时刻按 D-5；QRD 槽仍在 accept 时分配；原子语义按 `extAtomic` 走 AXI5 ATOP 或 Queen 内部读-改-写；ID 与退休规则按 D-18。
 
-阶段 A：通道与仲裁结构
+阶段 A：通道与仲裁结构（步骤 4–7 已落地，2026-12-09；步骤 1–3 的两条队列与两级仲裁随阶段 B/C 落地）
 
 1. 每条队列自持写侧、读侧与在途表；对外一个 AXI4 主口，复用 `src/utils/bus/amba4/axi` 的 `Axi4`/`Axi4Config`（`Axi4Config` 已带 `readIssuingCapability`/`writeIssuingCapability`），不新写总线。
 2. 队列内仲裁：`POLL_EQ`/`ATOMIC_RMW` 固定优先，其余（写侧、读侧取指）之间 RR。
 3. 外层两条队列之间 RR 仲裁到 AXI4 主口。
-4. outstanding（D-16）：`QueenConfig` 新增 `memOutstanding`（默认 16），在途表按上限准入；`memDepth`（现 8）语义保留给 POLL/ATOMIC 在途上限或统一到 `memOutstanding`。
-5. 位宽与访问粒度（D-16）：`QueenConfig.memDataBits` 默认 256；队列项 64 字节 = 2 beat；`POLL_EQ`/`ATOMIC_RMW` 目标只有 32 位，走窄访问（`size = 2`、按地址低位给 `strb`），位宽对不上时不再补齐整拍。
+4. outstanding（D-16）：**不新增 `memOutstanding`**。在途表每槽同时最多一笔总线事务，故 outstanding 结构性不超过 `memInflightDepth`（默认 8），准入仍按 `memInflightDepth`。`QueenConfig` 改为提供 `memIdWidth = log2Ceil(memInflightDepth + 2)`（ID 0 留给读与内部读-改-写，队列流量用 `queueAxiId = memInflightDepth + 1`）与 `memAxiConfig`（`useAtop = extAtomic`）。队列模块（阶段 B）接入后，队列侧在途写表另行约束总在途量。
+5. 位宽与访问粒度（D-16）：`QueenConfig.memDataBits` 默认 256（可选 32/64/128/256/512/1024）；队列项 64 字节 = 2 beat；`POLL_EQ`/`ATOMIC_RMW` 目标只有 32 位，走窄访问（`len = 0`、`size = 2`、按地址低位给 `strb`），位宽对不上时不再补齐整拍。
 6. 原子路径（D-14）：`QueenConfig.extAtomic`（默认 `false`）在例化时决定访存口形态：
    - `extAtomic = true`：访存口带 AXI5 ATOP，`ATOMIC_RMW` 直接编码成 ATOP 事务交外部执行；utils 的 `Axi4Config` 加 `useAtop`（`aw.atop: UInt(6.W)`，AXI4 模式下不驱动），已在 `src/utils/bus/amba4/axi` 落地。`ADD`/`CLR`/`SET` 用 AtomicStore（不需要返回数据），`SWAP` 用 AtomicSwap；编码按 AXI5 协议，取值见 §6 C-2。
    - `extAtomic = false`：Queen 自行「先读后写」——先发 READ，回数据后按 op 计算再发 WRITE；`SWAP` 不需要旧值，直接发 WRITE。
    - `QueenMemOp` 增加 `ATOMIC_SWAP`；`ATOMIC_RMW` 的 `aux=2'b11` 由 Reserved 改为 `SWAP`（`queenISA.md`、`spec.md` QN-F022 同步）。**不做 `CAS`**：指令只有 `rs1`/`rs2` 两个源寄存器，第二操作数没有来源。
    - 内部读-改-写不是原子的：软件需保证目标地址在 RMW 期间不被其它主机并发写（见 §6 C-1）。
+7. ID 与响应退休（D-18）：
+   - 读（`POLL_EQ`）与内部读-改-写的读/写一律用 ID 0，靠 AXI「同 ID 按序返回」用发出序 FIFO 配对；每笔在途原子事务用唯一 ID = 在途表槽号 + 1，槽在整笔退休前不复用，因此既满足「多笔在途原子不得共用 ID」，也满足「原子 ID 不得与在途非原子事务相同」。
+   - 响应按 ID 路由回槽位，**退休严格按请求序**（`rdData`/`err` 只在队头退休时给出），所以 `POLL_EQ` 看到的一定是排在它前面的 `ATOMIC_RMW` 落地之后的值。
+   - 同地址保护：某槽在发命令前，若在途表里更早的同地址条目尚未完成，则本槽不发；这保证后发读一定晚于前发原子。
+   - AW/W 配对：一笔写只要有一个通道已握手，就必须先把另一个通道发完，期间不再发别的写命令（AXI4 要求 W 数据跟随 AW 地址顺序）。
+   - `drop`（flush）期间停止发新命令，把未发出的条目直接退休，并抑制 `rdData`/`err` 输出。
 
 阶段 B：新增 `QueenCmdQueueMem`（GEMM/DMA 各一实例）
 
-1. 状态：写指针、已提交写指针、读指针、在途写表（乱序返回，按 tag/序号收齐）、基址与容量配置、越权掩码。
+1. 状态：写指针、已提交写指针、读指针、在途写表、基址与容量配置、越权掩码。**在途写表按 D-19 退化为发出序 FIFO**：队列写用固定 ID，AXI 保证同 ID 的 B 响应按发出序返回，因此不需要按 tag 乱序收齐。
 2. 接口：上游 `in: Decoupled(Vec(L, Valid(QueenDsaCommand)))`、下游 `out` 同形（整包粒度 ⇒ `QueenEndpointCtrl`/`QueenDsaAdapter` 零改动）、AXI4 侧写/读请求与响应、`flush`、`idle`、配置口。
 3. 边界规则：遇到 `RUN` 或 `QRD` 时，等截至该条（含该条）的写响应全部返回后才更新本队列写指针；读侧只在写指针更新后取该段。
 4. 应答（D-5）：写侧收下即应答 Score（`inst.fire` 语义不变，Score 侧无需改动）；`QRD` 由读侧执行后经 `asyncRd` 应答。
 5. flush：清读写指针与在途表；flush 期间上游仍 `ready=1` 接受并丢弃（与现状一致）。
-6. 队列项格式（第一阶段整包）：定长 64 字节——lane i 占 12 字节（`inst`/`rs1`/`rs2` 各 4 字节），偏移 48 处 4 字节 `valid` 掩码，其余保留；第二阶段（D-4 优化，T-2）可在同一条目内紧凑打包多条 lane，格式保持定长以兼容。
+6. 队列项格式（第一阶段整包）：定长 64 字节——lane i 占 12 字节（`inst`/`rs1`/`rs2` 各 4 字节），偏移 48 处 4 字节 `valid` 掩码，其余保留；第二阶段（D-4 优化，T-2）可在同一条目内紧凑打包多条 lane，格式保持定长以兼容。64 字节在默认 256 位总线上是 **2 beat**：写突发 `awlen=1`、W 两拍且 `WLAST` 在第二拍；取指读突发 `arlen=1`、R 两拍且 `RLAST` 在第二拍。仲裁按**命令**锁定：一笔写发出 AW 后，W 两拍必须连续发完，期间不插别的写命令（阶段 A 落地的 `partialWrite` 钉住规则扩展到多拍）。**基址要求 64 字节对齐**（不是 4 字节）：AXI 突发不得跨越 4 KB 边界，64 字节的项落在 4 字节对齐的基址上可能跨 4 KB。
 7. 不为循环机制做任何实现（Q-6 机制 TBD）：只在 Queen 内部窗口预留 `0x320..0x36F` 地址段；读指针回退能力等循环计划确定后再评估。
+8. ID（D-19）：队列的写与取指共用**一个固定 ID**，取值 `memInflightDepth + 1`，与原子 ID 段（`1..memInflightDepth`）和读/内部读-改-写的 ID 0 都不重叠；`QueenConfig.memIdWidth` 相应改为 `log2Ceil(memInflightDepth + 2)`，`memAxiConfig.idWidth` 同步。队列内部不做逐项唯一 ID、不需要 ID 池。
+9. 取指粒度（D-20）：第一阶段严格一次一项，取完再取下一项，在途读深度 1；不做预取（是否预取见 T-5）。
+10. 优先级（D-21）：`POLL_EQ`/`ATOMIC_RMW` 严格固定优先于队列写侧与取指，不加防饿死保底；`POLL_INTERVAL` 下限由软件保证（写入 `queenISA.md`）。
 
 阶段 C：`QueenDsaDecoder` 替换两条片上 FIFO
 
@@ -311,7 +330,7 @@
 
 阶段 D：`QueenTop` 接线与 flush/idle 语义
 
-1. 新增 AXI4 主口端口（[QueenTop.scala:17-49](file:///Users/wangliutailong/Qoder_Proj/Chisel_Learn/src/queen/scala/main/QueenTop.scala#L17)）；`QueenMemMaster`（[:86-91](file:///Users/wangliutailong/Qoder_Proj/Chisel_Learn/src/queen/scala/main/QueenTop.scala#L86)，现状 32 位单通道、只服务 POLL_EQ/ATOMIC）升级为 AXI4 主口前端并纳入两队列仲裁；`extAtomic = true` 时同一端口带 ATOP 字段（D-14）。`QueenMemMaster` 现有的「响应必须按请求序返回」前提在 AXI4 上要改为按 ID/tag 收齐后在途表里排序，或要求 SoC 对同一 ID 按序返回（§6 C-4）。
+1. 新增 AXI4 主口端口（[QueenTop.scala:17-49](file:///Users/wangliutailong/Qoder_Proj/Chisel_Learn/src/queen/scala/main/QueenTop.scala#L17)）；`QueenMemMaster`（[:86-91](file:///Users/wangliutailong/Qoder_Proj/Chisel_Learn/src/queen/scala/main/QueenTop.scala#L86)）已升级为 AXI4 主口前端（`extAtomic = true` 时同一端口带 ATOP 字段，D-14），响应顺序按 D-18 处理。**本阶段剩余**：把两条队列的内存访问纳入该主口的两级仲裁。
 2. `io.idle` 与 `flush.io.drained`（[:107-110](file:///Users/wangliutailong/Qoder_Proj/Chisel_Learn/src/queen/scala/main/QueenTop.scala#L107)、[:119](file:///Users/wangliutailong/Qoder_Proj/Chisel_Learn/src/queen/scala/main/QueenTop.scala#L119)）纳入队列模块 idle，否则 flush 会在在途写未收齐时 ack。
 3. `flush.io.disturb`（[:121-123](file:///Users/wangliutailong/Qoder_Proj/Chisel_Learn/src/queen/scala/main/QueenTop.scala#L121)）纳入队列内存响应（属总线响应扰动）。
 4. 端点控制与适配链路（[:76-81](file:///Users/wangliutailong/Qoder_Proj/Chisel_Learn/src/queen/scala/main/QueenTop.scala#L76)）形状不变。
@@ -329,7 +348,7 @@
 
 | 地址 | 名称 | 读写 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `0x70` | `Q_BASE_GEMM` | RW | 队列基址（字节，32 位；低 2 位必须为 0） |
+| `0x70` | `Q_BASE_GEMM` | RW | 队列基址（字节，32 位；低 6 位必须为 0，即 64 字节对齐） |
 | `0x71` | `Q_BASE_DMA` | RW | 同上 |
 | `0x72` | `Q_CAP_GEMM` | RW | 容量（条目数；0 = 禁用该队列，该端点指令按越权处理） |
 | `0x73` | `Q_CAP_DMA` | RW | 同上 |
@@ -340,16 +359,16 @@
 | `0x78` | `Q_OSTATE` | RO | 在途写计数与队列空标志（调试用；正常运行不轮询） |
 | `0x80 + s` | `SRC_ALLOW[s]` | RW | 来源 s 的越权掩码：bit0 允许 GEMM、bit1 允许 DMA；SCHED 恒允许；复位全 1 |
 
-2. 越权处理：在 accept 时判定；越权指令**不入队、直接丢弃**并报 fault（来源契约要求报 fault）。`numSources = 1` 时掩码复位全 1，行为与现状一致。
+2. 越权处理：在 accept 时判定；越权指令**不入队、直接丢弃**并报 fault（来源契约要求报 fault）。`numSources = 1` 时掩码复位全 1，行为与现状一致。**当前暂缓**（2026-12-09）：`QueenConfig` 没有 `numSources`、`QueenIssue` 没有 `source` 字段，`SRC_ALLOW` 无从判定；已落地的是「`Q_CAP_* = 0` 时该队列不准入」，即 CPU 会一直等 `ready`，与本条计划的「丢弃并报 kind=5/code 2」不同。
 3. 顺序约定：这些寄存器在 SCHED 空间，与 GEMM/DMA 队列之间**没有顺序保证**（QWR/QRD 走 SCHED 通路，队列指令走各自端点队列），因此软件必须在该队列发第一条指令之前完成基址/容量/`SRC_ALLOW` 配置；运行中改配置需要软件自行保证队列已空。`queenISA.md` 需写明这条约定。
 4. 新增 fault kind=5「指令队列」（`faultKindWidth = 3`，kind 0..4 已用，5 空闲）：
    - code 0：队列内存读写总线错误；
-   - code 1：队列配置非法（基址未 4 字节对齐、容量 × 64 字节越出地址空间）；
+   - code 1：队列配置非法（基址未 64 字节对齐、容量 × 64 字节越出地址空间）；
    - code 2：越权。
    - endpoint：0 = GEMM 队列、1 = DMA 队列、3 = SCHED（配置类）。
 5. 写侧已 accept 的指令若在内存写阶段失败，Score 侧 ROB 项已退休，只能靠 kind=5/code 0 中断恢复（D-17：软件接受中断恢复），需在 `queenISA.md` 写明这条软件约定。
 6. `QueenConfig.cmdRingDepth`（[QueenConfig.scala:10-11](file:///Users/wangliutailong/Qoder_Proj/Chisel_Learn/src/queen/scala/main/QueenConfig.scala#L10)、[:26](file:///Users/wangliutailong/Qoder_Proj/Chisel_Learn/src/queen/scala/main/QueenConfig.scala#L26)）语义改为内存队列容量或删除，`require` 同步。
-7. `QueenConfig` 新增 `memDataBits`（默认 256）、`memOutstanding`（默认 16）、`extAtomic`（默认 `false`），`require` 同步。
+7. `QueenConfig` 新增 `memDataBits`（默认 256）、`extAtomic`（默认 `false`）、`memIdWidth`/`memAxiConfig`（`require` 同步）；不新增 `memOutstanding`（D-16）。
 
 阶段 G：文档
 
@@ -361,8 +380,8 @@
 | :--- | :--- |
 | 新增 `QueenCmdQueueMem.scala` | 内存队列：指针、在途写表、边界提交、配置口、越权 |
 | `QueenDsaDecoder.scala` | 两条 `Queue` → `QueenCmdQueueMem`；准入、flush、idle、越权检查 |
-| `QueenMemMaster.scala` | 32 位单通道 → AXI4 主口前端；outstanding 可配；`ATOMIC_SWAP`；`extAtomic` 双路径（ATOP / 读-改-写） |
-| `QueenConfig.scala` | `cmdRingDepth` 语义/删除；新增 `memDataBits`、`memOutstanding`、`extAtomic` |
+| `QueenMemMaster.scala` | 32 位单通道 → AXI4 主口前端（已落地）；`ATOMIC_SWAP`；`extAtomic` 双路径（ATOP / 读-改-写）；D-18 的 ID、退休、同地址保护与 AW/W 配对 |
+| `QueenConfig.scala` | `cmdRingDepth` 语义/删除；新增 `memDataBits`、`extAtomic`、`memIdWidth`、`memAxiConfig`（不新增 `memOutstanding`） |
 | `QueenTop.scala` | AXI4 主口端口（可选 ATOP）、两级仲裁、idle/drained/disturb、kind=5 fault 源 |
 | `QueenSchedCtrl.scala` | 新增 `0x70..0x78`、`0x80+s` 寄存器区与读写合法性 |
 | `src/utils/bus/amba4/axi/Axi4.scala` | `Axi4Config` 新增 `useAtop`，`Axi4Aw` 新增可选 `atop: UInt(6.W)`（AXI4 模式不驱动） |
@@ -371,18 +390,19 @@
 验收点：
 
 - 单元（`QueenCmdQueueMemSpec`）：
-  1. 写响应乱序返回时，写指针只在 `RUN`/`QRD` 边界后更新；
+  1. 写响应返回时，写指针只在 `RUN`/`QRD` 边界后更新（D-19 下队列写用固定 ID，B 响应按发出序返回，不存在乱序）；
   2. 读侧不取未提交段；
   3. 容量满时上游 `ready` 拉低、不丢不重；
   4. flush 清指针且不再执行旧指令；
-  5. 基址/容量配置生效，非法配置报 kind=5/code 1；
+  5. 基址/容量配置生效，非法配置时 `cfgErr` 拉高且不发任何总线请求（kind=5/code 1 的上报属阶段 F）；
   6. `idle` 覆盖在途写；
-  7. 队列内 `POLL_EQ`/`ATOMIC_RMW` 优先于取指与写侧；
-  8. outstanding 达到上限时停止发新请求，不超发。
+  7. outstanding 达到上限时停止发新请求，不超发。
+- 顶层（`QueenTopSpec`，阶段 D）：队列内 `POLL_EQ`/`ATOMIC_RMW` 优先于取指与写侧（此条验收点属两级仲裁，单元 spec 不覆盖）。
 - 原子路径（`QueenMemMasterSpec` 扩展，两种 `extAtomic` 各跑一遍）：
   1. `ADD`/`CLR`/`SET`/`SWAP` 在 ATOP 路径下编码正确、在内部路径下读-改-写结果一致；
   2. 内部路径的读与写之间插入 flush 时不产生半完成的写；
   3. 32 位窄访问的 `size`/`strb` 正确，不误伤相邻 32 位。
+  - 现状（2026-12-09）：`QueenMemMasterSpec` 8 项全绿，覆盖 ATOP 编码与唯一 ID、内部读-改-写、窄访问 `strb`、同地址保序、错误按请求序上报、`drop` 抑制输出，以及随机流量对顺序参考模型的一致性。
 - 集成：
   1. `QueenDsaDecoderSpec` 的 FIFO 参考模型换成内存队列模型（写侧 accept + 边界提交）；
   2. 连续发超过 16 条指令不再被拒（深度限制解除）；
@@ -477,7 +497,7 @@
 - 新执行点 spec：
   1. 一条队列 `POLL_EQ` 等待时，另一条队列 `RUN` 照常执行；
   2. 超时中止后放行本队列，且在途 READ 未回时不得提前放行、超时后不得再发 READ；
-  3. `ATOMIC_RMW` 发出即放行，最多 `memDepth` 笔在途；
+  3. `ATOMIC_RMW` 发出即放行，最多 `memInflightDepth` 笔在途；
   4. `SIGNAL_EVENT endpoint=GEMM` 在 GEMM 队列里按序执行；
   5. 清 fault 的 `QWR1 endpoint=SCHED` 不被内存队列里未完成的 `POLL_EQ` 挡住；
   6. 地址未对齐与总线错误仍报 kind=3（code 1/0），endpoint 为实际端点；
@@ -533,13 +553,14 @@
 
 | # | 约束 | 落实方式 | 状态 | 最后更新 |
 | :--- | :--- | :--- | :--- | :--- |
-| C-1 | `extAtomic = false` 时 Queen 的读-改-写不是原子的 | `queenISA.md` 写明：目标地址在 RMW 期间不得被其它主机并发写；软件自行保证 | 待落实 | 2026-12-08 |
-| C-2 | `extAtomic = true` 依赖 AXI5 ATOP | utils 的 `Axi4Config`/`Axi4Aw` 已加可选 `atop`（`useAtop`）；ATOP 编码按 AXI5 协议（ARM IHI 0022E）：`aw_atop[5:4]` = `00` 非原子 / `01` AtomicStore / `10` AtomicLoad / `11` AtomicSwap（`[3:0]=0000`）；`[3:0]` 操作为 `0000` ADD / `0001` CLR / `0010` EOR / `0011` SET / `0100` SMAX / `0101` SMIN / `0110` UMAX / `0111` UMIN。Queen 只用 AtomicStore（`ADD`/`CLR`/`SET`）与 AtomicSwap；AtomicCompare（`[3:0]=0001`，W 通道两拍、`awlen=1`）因不做 `CAS` 而不使用 | 待落实（utils 字段已加，2026-12-09） | 2026-12-09 |
+| C-1 | `extAtomic = false` 时 Queen 的读-改-写不是原子的 | `queenISA.md` 写明：目标地址在 RMW 期间不得被其它主机并发写；软件自行保证 | 已落实（`queenISA.md` §14 已写明两条路径的原子性差异，2026-12-09） | 2026-12-09 |
+| C-2 | `extAtomic = true` 依赖 AXI5 ATOP | utils 的 `Axi4Config`/`Axi4Aw` 已加可选 `atop`（`useAtop`）；ATOP 编码按 AXI5 协议（ARM IHI 0022E）：`aw_atop[5:4]` = `00` 非原子 / `01` AtomicStore / `10` AtomicLoad / `11` 且 `[3:0] = 0000` AtomicSwap、`0001` AtomicCompare；`aw_atop[3]` = 字节序（`0` = little-endian）；`aw_atop[2:0]` = 操作 `000` ADD / `001` CLR / `010` EOR / `011` SET / `100` SMAX / `101` SMIN / `110` UMAX / `111` UMIN。Queen 实际取值：`ADD` = `0x10`、`CLR` = `0x11`、`SET` = `0x13`（AtomicStore，只需 B 响应）、`SWAP` = `0x30`（AtomicSwap，除 B 外 R 通道带回原值）；AtomicCompare（`0x31`，W 两拍、`awlen = 1`）因不做 `CAS` 而不使用 | 已落实（utils 字段与 `QueenMemMaster` 编码均已落地，2026-12-09） | 2026-12-09 |
 | C-3 | `0x300..0x3FF` 由 Queen 队列侧占用 | 设备侧文档/spec 声明不得使用该段（现状 WorkerBee 最大 `0x4C`、ForagerBee `numCfg = 0x23`，均无冲突）；`queenISA.md` 写明窗口由 Queen 应答、QWR1-only | 待落实 | 2026-12-08 |
-| C-4 | AXI4 响应顺序 | `QueenMemMaster` 现有「响应按请求序返回」前提（[QueenMemMaster.scala:19-23](file:///Users/wangliutailong/Qoder_Proj/Chisel_Learn/src/queen/scala/main/QueenMemMaster.scala#L19)）在 AXI4 上要么改为按 ID/tag 在在途表里排序，要么要求 SoC 对同一 ID 保序返回 | 待落实 | 2026-12-08 |
+| C-4 | AXI4 响应顺序 | 按 D-18 落实：读与内部读-改-写固定 ID 0（同 ID 保序配对），原子事务唯一 ID = 在途表槽号 + 1，响应按 ID 路由回槽位、退休按请求序；不再要求 SoC 对整个口按请求序返回，只需满足 AXI 的「同 ID 按序、异 ID 可乱序」 | 已落实（2026-12-09） | 2026-12-09 |
 | C-5 | 循环体内 `SIGNAL_TIMELINE` 显式赋值必须单调不减 | 违反时按既有规则报 kind=2（rollback）；`queenISA.md` 建议体内只用自增 | 待落实（随 Q-6 计划） | 2026-12-08 |
-| C-6 | 写侧已 accept 指令的写内存失败靠中断恢复 | D-17：`queenISA.md` 写明 kind=5/code 0 的软件恢复流程 | 待落实 | 2026-12-08 |
+| C-6 | 写侧已 accept 指令的写内存失败靠中断恢复 | D-17：`queenISA.md` 写明 kind=5/code 0 的软件恢复流程 | 已落实（`queenISA.md` §16.3 已写明四步恢复流程，2026-12-09） | 2026-12-09 |
 | C-7 | 新增 AXI4 主口会改 HiveCore 顶层端口 | 与 coralnpu_google 侧集成对齐（端口名、位宽、ATOP 是否存在） | 待落实 | 2026-12-08 |
+| C-8 | `POLL_EQ`/`ATOMIC_RMW` 固定优先可能压住队列取指 | 按 D-21 不加硬件保底；`queenISA.md` 写明 `POLL_INTERVAL` 下限由软件保证（保证队列取指不被饿死） | 已落实（`queenISA.md` §13 与 §18 第 39 项，2026-12-09） | 2026-12-09 |
 
 ## 7. 文档变更记录
 
@@ -552,3 +573,11 @@
 | 2026-12-08 | 重排章节结构；新增 §1 状态跟踪表与 §0.3 更新规则；Q-6 整体机制改为 TBD（§5.7），待单独行动计划 |
 | 2026-12-09 | T-3 裁定为按 AXI5 协议实现，ATOP 编码写入 §6 C-2；Q-2（批次 1）Queen 侧实施完成并验证，状态转「已完成（Queen 侧）」 |
 | 2026-12-09 | D-14 修订：不做 `CAS`，`aux=2'b11` 定为 `SWAP`（AXI5 AtomicSwap）；Q-3 转「进行中」，阶段 A 已落地 utils `useAtop`/`aw.atop` 与 `ATOMIC_SWAP` |
+| 2026-12-09 | Q-3 阶段 A 步骤 4–7 落地：`QueenMemMaster` 升 AXI4 主口前端、`QueenTop` 换 `memAxi` 端口、`extAtomic` 双路径；新增 D-18（ID 与退休规则），D-16 修订为不新增 `memOutstanding`；修正 §6 C-2 的 ATOP 编码描述（`[3]` 是字节序、`[2:0]` 才是操作），C-2/C-4 转「已落实」；`*Queen*` 170 项全绿 |
+| 2026-12-09 | 文档同步：`spec.md` 升 `v7.0.0`（顶层端口不兼容变更）并补 QN-F026/QN-F009/QN-F022 与端口表；`queenHarewareInterface.md` 第 8 章改写为 AXI4 主口（含 ID、退休、窄访问、两条原子路径）；`queenISA.md` §14 补 `extAtomic` 原子性约定（C-1 转「已落实」）并修正 QRD 读错误写回描述；`QueenSchedCtrl` 两处注释随新退休语义更新 |
+| 2026-12-09 | Q-3 阶段 B 前置裁定：新增 D-19（队列流量用固定 ID = `memInflightDepth + 1`，`memIdWidth` 改 `log2Ceil(memInflightDepth + 2)`，在途写表退化为发出序 FIFO）、D-20（读侧严格一次一项、不预取）、D-21（poll/atomic 严格固定优先、不加保底），并新增 §6 C-8 与 §1.3 T-4 指向 `POLL_INTERVAL` 下限的软件约定 |
+| 2026-12-09 | T-2 改写为「队列项写入内存的格式（当前粗暴排列）」并标 TBD 后续优化；新增 T-5「队列读侧是否预取」为机制 TBD；D-20 相应限定为「第一阶段不做预取」 |
+| 2026-12-09 | `QueenConfig.memDepth` 更名为 `memInflightDepth`（语义写死为「`QueenMemMaster` 在途表槽数 = 同时可接受的 `POLL_EQ`/`ATOMIC_RMW` 请求数上限」），同步代码、测试与四份文档；`memIdWidth` 相应改为 `log2Ceil(memInflightDepth + 2)` 并新增 `queueAxiId` |
+| 2026-12-09 | Q-3 阶段 B 落地：新增 `QueenCmdQueueMem`（写侧快照式单命令发出、在途写深度 2、边界提交写指针、读侧在途深度 1、flush 死响应计数、`busErr`/`cfgErr`/`wptr`/`rptr`/`idle` 观测口）与 `QueenCmdQueueMemSpec`（8 项，含 64/256/512 位总线随机流量），单元全绿。写侧改为「AW 握手后下一拍才发 W」：AXI 禁止 `WVALID` 依赖 `AWREADY`，这样写命令的 AW/W 配对一一对应。同步修正文档：队列基址要求 64 字节对齐（4 字节对齐的 64 字节项可能跨 4 KB 边界），验收点 1 去掉「乱序」（D-19 固定 ID 下 B 按序返回），验收点 7（poll/atomic 优先）改归阶段 D 的两级仲裁 |
+| 2026-12-09 | Q-3 阶段 C/D 与阶段 F 步骤 1、4 落地：`QueenDsaDecoder` 两条片上 FIFO 换成两个 `QueenCmdQueueMem`（准入改用 `admit`，`io.idle` 纳入在途写，`emptyRun`/`openGroup` 语义不变）；`QueenTop` 新增 `QueenMemArbiter` 三主口两级仲裁（`QueenMemMaster` > GEMM 队列 > DMA 队列），`flush` 改用 `io.flushing`；`QueenSchedCtrl` 新增 `0x70..0x78`（QWR1 专用）与 fault kind=5（code 0 队列访存总线错误、code 1 基址/容量配置非法，`cfgErr` 取上升沿上报）。`QueenDsaDecoderSpec` 重写为内存队列参考模型（18 项），`QueenTopSpec`/`QueenConfigPathSpec` 补 AXI 从口、队列配置与 `offer` 重试，`QueenSchedCtrlSpec` 补 3 项队列寄存器覆盖；`*Queen*` 186 项全绿。D-8 越权（`SRC_ALLOW`）暂缓，原因记在 §1.1 |
+| 2026-12-09 | Q-3 阶段 E 与阶段 G 落地，Q-3 转「已完成（Queen 侧）」。阶段 E：QRD 仍在前端 accept 分配，`qrdDepth` 成为系统内 QRD 总数上限（`QueenDsaDecoder` 按 `qrdUsed` 准入），`QueenTopSpec` 补「队列未执行期间在途表槽已占用」用例。阶段 G：`spec.md` 升 `v8.0.0`（内存队列结构、两级仲裁、`0x70..0x78`、fault kind=5、容量与时序、附录 A）；`queenHarewareInterface.md` 改写第 4/6/8/9/11/12/15 章，并修正 §12 编号断裂与三处「读错误不写回」的过期描述；`queenISA.md` 新增 §2.4 内存队列软件约定、§13 `POLL_INTERVAL` 下限约定、§16.3 kind=5 与 kind=5/code 0 中断恢复流程、§17 队列配置封装、§18 第 36–39 项。T-4 与 §6 C-6/C-8 转「已落实」；`*Queen*` 187 项全绿 |

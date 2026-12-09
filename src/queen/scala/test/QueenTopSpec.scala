@@ -5,6 +5,8 @@ import chisel3.simulator.scalatest._
 import org.scalatest.flatspec.AnyFlatSpec
 import org.scalatest.matchers.should.Matchers
 
+import scala.collection.mutable
+
 class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
     implicit val plainVerilator: HasSimulator = HasSimulator.simulators.verilator(
         verilatorSettings = svsim.verilator.Backend.CompilationSettings.default
@@ -73,6 +75,81 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
         else if (c.funct3 == 0) Native(Write2, c.base, c.base + 1, c.rs1, c.rs2, 0)
         else Native(Write1, ((c.inst >> 20) & 1023).toInt, 0, c.rs1, 0, 0)
 
+    private class AxiSlave(axi: Axi4, cfg: QueenConfig, mem: mutable.Map[BigInt, BigInt]) {
+        private val beatBits = cfg.memDataBits
+        private val beatMask = (BigInt(1) << beatBits) - 1
+        private var awQ = Vector.empty[(BigInt, Int, BigInt)]
+        private var wQ = Vector.empty[BigInt]
+        private var bQ = Vector.empty[BigInt]
+        private var rQ = Vector.empty[(BigInt, BigInt, Boolean)]
+
+        def init(): Unit = {
+            axi.aw.ready.poke(false.B)
+            axi.w.ready.poke(false.B)
+            axi.ar.ready.poke(false.B)
+            axi.b.valid.poke(false.B)
+            axi.b.payload.id.foreach(_.poke(0.U))
+            axi.b.payload.resp.foreach(_.poke(0.U))
+            axi.r.valid.poke(false.B)
+            axi.r.payload.id.foreach(_.poke(0.U))
+            axi.r.payload.data.poke(0.U)
+            axi.r.payload.resp.foreach(_.poke(0.U))
+            axi.r.payload.last.foreach(_.poke(false.B))
+        }
+
+        def pre(): Unit = {
+            axi.aw.ready.poke(true.B)
+            axi.w.ready.poke(true.B)
+            axi.ar.ready.poke(true.B)
+            val b = bQ.headOption
+            axi.b.valid.poke(b.nonEmpty.B)
+            b.foreach(id => axi.b.payload.id.foreach(_.poke(id.U)))
+            val r = rQ.headOption
+            axi.r.valid.poke(r.nonEmpty.B)
+            r.foreach { case (id, data, last) =>
+                axi.r.payload.id.foreach(_.poke(id.U))
+                axi.r.payload.data.poke(data.U)
+                axi.r.payload.last.foreach(_.poke(last.B))
+            }
+        }
+
+        def post(): Unit = {
+            if (axi.b.valid.peek().litToBoolean && axi.b.ready.peek().litToBoolean) {
+                bQ = bQ.drop(1)
+            }
+            if (axi.r.valid.peek().litToBoolean && axi.r.ready.peek().litToBoolean) {
+                rQ = rQ.drop(1)
+            }
+            if (axi.aw.valid.peek().litToBoolean && axi.aw.ready.peek().litToBoolean) {
+                awQ = awQ :+ ((axi.aw.payload.addr.peek().litValue,
+                    axi.aw.payload.len.get.peek().litValue.toInt,
+                    axi.aw.payload.id.get.peek().litValue))
+            }
+            if (axi.w.valid.peek().litToBoolean && axi.w.ready.peek().litToBoolean) {
+                wQ = wQ :+ axi.w.payload.data.peek().litValue
+            }
+            while (awQ.nonEmpty && wQ.size >= awQ.head._2 + 1) {
+                val (addr, len, id) = awQ.head
+                val n = len + 1
+                mem(addr) = (0 until n).foldLeft(BigInt(0)) { (acc, i) =>
+                    acc | ((wQ(i) & beatMask) << (i * beatBits))
+                }
+                wQ = wQ.drop(n)
+                awQ = awQ.drop(1)
+                bQ = bQ :+ id
+            }
+            if (axi.ar.valid.peek().litToBoolean && axi.ar.ready.peek().litToBoolean) {
+                val addr = axi.ar.payload.addr.peek().litValue
+                val len = axi.ar.payload.len.get.peek().litValue.toInt
+                val id = axi.ar.payload.id.get.peek().litValue
+                val item = mem.getOrElse(addr, BigInt(0))
+                rQ = rQ ++ (0 to len).map { i =>
+                    (id, (item >> (i * beatBits)) & beatMask, i == len)
+                }
+            }
+        }
+    }
+
     private class Driver(dut: QueenTop, cfg: QueenConfig) {
         private val lanes = cfg.instructionLanes
         private val width = cfg.nativeWidth
@@ -84,6 +161,8 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
         var dmaTraces = Vector.empty[(BigInt, BigInt)]
         var schedTraces = Vector.empty[(BigInt, BigInt)]
         var asyncReady = true
+        private val mem = mutable.Map.empty[BigInt, BigInt]
+        private val slave = new AxiSlave(dut.io.memAxi, cfg, mem)
 
         dut.io.inst.foreach { p => p.valid.poke(false.B); p.bits.inst.poke(0.U); p.bits.pc.poke(0.U) }
         dut.io.regRead.foreach { p => p.valid.poke(false.B); p.bits.poke(0.U) }
@@ -107,6 +186,7 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
             r.valid.poke(false.B); r.bits.data.poke(0.U); r.bits.err.poke(false.B)
         }
         dut.io.asyncRd.ready.poke(true.B)
+        slave.init()
         dut.reset.poke(true.B)
         dut.clock.step(2)
         dut.reset.poke(false.B)
@@ -121,34 +201,49 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
                     l.bits.swTag.peek().litValue)
             }.toVector
 
-        /** 提供一整包，返回各 lane 是否被接受；trap 与 inst.valid 同拍，故在 step 前采样。 */
-        def offer(commands: (Int, Cmd)*): Vector[Boolean] = {
+        /** 提供一整包，返回各 lane 是否被接受；trap 与 inst.valid 同拍，故在 step 前采样。
+          * 队列准入要等在途写回落，offer 反复提供直到有 lane 被接受或 trap。 */
+        def offer(commands: (Int, Cmd)*): Vector[Boolean] = offerLimit(commands, 400)
+
+        /** 只提供一拍：用于断言「本拍就是不该被接受」。 */
+        def offerOnce(commands: (Int, Cmd)*): Vector[Boolean] = offerLimit(commands, 1)
+
+        private def offerLimit(commands: Seq[(Int, Cmd)], limit: Int): Vector[Boolean] = {
             val packet = commands.foldLeft(Vector.fill[Option[Cmd]](lanes)(None)) {
                 case (v, (i, c)) => v.updated(i, Some(c))
             }
-            for (i <- 0 until lanes) {
-                val c = packet(i)
-                dut.io.inst(i).valid.poke(c.nonEmpty.B)
-                dut.io.inst(i).bits.inst.poke(c.map(_.inst).getOrElse(BigInt(0)).U)
-                dut.io.inst(i).bits.pc.poke(c.map(_.pc).getOrElse(BigInt(0)).U)
-            }
-            val accepted = Vector.tabulate(lanes) { i =>
-                packet(i).nonEmpty && dut.io.inst(i).ready.peek().litToBoolean
-            }
-            if (dut.io.trap.valid.peek().litToBoolean) {
-                traps = traps :+ ((dut.io.trap.bits.pc.peek().litValue,
-                    dut.io.trap.bits.inst.peek().litValue,
-                    dut.io.trap.bits.cause.peek().litValue.toInt))
-            }
-            dut.clock.step()
-            // 次拍送操作数，只与本拍已 fire 的 lane 配对。
-            for (i <- 0 until lanes) {
-                val c = if (accepted(i)) packet(i) else None
-                dut.io.inst(i).valid.poke(false.B)
-                dut.io.regRead(2 * i).valid.poke(c.nonEmpty.B)
-                dut.io.regRead(2 * i).bits.poke(c.map(_.rs1).getOrElse(BigInt(0)).U)
-                dut.io.regRead(2 * i + 1).valid.poke(c.nonEmpty.B)
-                dut.io.regRead(2 * i + 1).bits.poke(c.map(_.rs2).getOrElse(BigInt(0)).U)
+            var accepted = Vector.fill(lanes)(false)
+            var trapped = false
+            var n = 0
+            while (!accepted.exists(identity) && !trapped && n < limit) {
+                slave.pre()
+                for (i <- 0 until lanes) {
+                    val c = packet(i)
+                    dut.io.inst(i).valid.poke(c.nonEmpty.B)
+                    dut.io.inst(i).bits.inst.poke(c.map(_.inst).getOrElse(BigInt(0)).U)
+                    dut.io.inst(i).bits.pc.poke(c.map(_.pc).getOrElse(BigInt(0)).U)
+                }
+                accepted = Vector.tabulate(lanes) { i =>
+                    packet(i).nonEmpty && dut.io.inst(i).ready.peek().litToBoolean
+                }
+                if (dut.io.trap.valid.peek().litToBoolean) {
+                    traps = traps :+ ((dut.io.trap.bits.pc.peek().litValue,
+                        dut.io.trap.bits.inst.peek().litValue,
+                        dut.io.trap.bits.cause.peek().litValue.toInt))
+                    trapped = true
+                }
+                slave.post()
+                dut.clock.step()
+                // 次拍送操作数，只与本拍已 fire 的 lane 配对。
+                for (i <- 0 until lanes) {
+                    val c = if (accepted(i)) packet(i) else None
+                    dut.io.inst(i).valid.poke(false.B)
+                    dut.io.regRead(2 * i).valid.poke(c.nonEmpty.B)
+                    dut.io.regRead(2 * i).bits.poke(c.map(_.rs1).getOrElse(BigInt(0)).U)
+                    dut.io.regRead(2 * i + 1).valid.poke(c.nonEmpty.B)
+                    dut.io.regRead(2 * i + 1).bits.poke(c.map(_.rs2).getOrElse(BigInt(0)).U)
+                }
+                n += 1
             }
             accepted
         }
@@ -157,6 +252,7 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
             dut.io.gemm.ready.poke(gemmReady.B)
             dut.io.dma.ready.poke(dmaReady.B)
             dut.io.asyncRd.ready.poke(asyncReady.B)
+            slave.pre()
             if (dut.io.trap.valid.peek().litToBoolean) {
                 traps = traps :+ ((dut.io.trap.bits.pc.peek().litValue,
                     dut.io.trap.bits.inst.peek().litValue,
@@ -184,10 +280,20 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
                 schedTraces = schedTraces :+ ((dut.io.schedTrace.bits.swTag.peek().litValue,
                     dut.io.schedTrace.bits.hwTag.peek().litValue))
             }
+            slave.post()
             dut.clock.step()
         }
 
-        def settle(cycles: Int = 12): Unit = for (_ <- 0 until cycles) step()
+        def settle(cycles: Int = 40): Unit = for (_ <- 0 until cycles) step()
+
+        /** 队列复位后是关的：软件必须先经 SCHED 写好基址/容量，指令才会被准入。 */
+        def configureQueues(gemmBase: BigInt = BigInt(0x10000), dmaBase: BigInt = BigInt(0x20000),
+                            cap: Int = cfg.cmdRingDepth): Unit = {
+            offer(0 -> qwr1(Sched, 0x70, gemmBase), 1 -> qwr1(Sched, 0x71, dmaBase),
+                2 -> qwr1(Sched, 0x72, BigInt(cap)), 3 -> qwr1(Sched, 0x73, BigInt(cap)))
+            settle()
+        }
+        configureQueues()
 
         private def pokeCompletion(port: Valid[QueenDsaCompletion], c: Option[Comp]): Unit = {
             port.valid.poke(c.nonEmpty.B)
@@ -238,14 +344,16 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
 
     behavior of "QueenTop"
 
-    it should "route a four-write GEMM packet to one native beat and leave DMA idle" in {
+    it should "route a GEMM packet's writes and its RUN to two native beats and leave DMA idle" in {
         val cfg = QueenConfig()
         simulate(new QueenTop(cfg)) { dut =>
             val d = new Driver(dut, cfg)
-            val cmds = (0 until 4).map(i => qwr1(Gemm, i, 0x100 + i, pc = 0x10 + i))
+            // 队列项遇到 RUN/QRD 边界才提交并被取指，故末 lane 放 RUN。
+            val cmds = Vector(qwr1(Gemm, 0, 0x100, pc = 0x10), qwr1(Gemm, 1, 0x101, pc = 0x11),
+                qwr1(Gemm, 2, 0x102, pc = 0x12), run(Gemm, 0, pc = 0x13))
             d.offer(cmds.zipWithIndex.map { case (c, i) => i -> c }: _*)
             d.settle()
-            d.gemmBeats shouldBe Vector(cmds.map(expected).toVector)
+            d.gemmBeats shouldBe Vector(cmds.take(3).map(expected).toVector, Vector(expected(cmds(3))))
             d.dmaBeats shouldBe empty
             d.traps shouldBe empty
         }
@@ -257,11 +365,12 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
             val d = new Driver(dut, cfg)
             val g0 = qwr2(Gemm, 4, 0xaa, 0xbb, pc = 0x20)
             val d0 = qwr1(Dma, 0x30, 0xcc, pc = 0x24)
+            val d1 = run(Dma, 0x22, pc = 0x26)
             val g1 = run(Gemm, 0x11, 0x1234, pc = 0x28)
-            d.offer(0 -> g0, 1 -> d0, 3 -> g1)
+            d.offer(0 -> g0, 1 -> d0, 2 -> d1, 3 -> g1)
             d.settle()
             d.gemmBeats shouldBe Vector(Vector(expected(g0)), Vector(expected(g1)))
-            d.dmaBeats shouldBe Vector(Vector(expected(d0)))
+            d.dmaBeats shouldBe Vector(Vector(expected(d0)), Vector(expected(d1)))
             d.traps shouldBe empty
         }
     }
@@ -271,10 +380,12 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
         simulate(new QueenTop(cfg)) { dut =>
             val d = new Driver(dut, cfg)
             val c = qwr2(Dma, 62, BigInt("aaaa0001", 16), BigInt("bbbb0002", 16), pc = 0x40)
-            d.offer(2 -> c)
+            val r = run(Dma, 0, pc = 0x44)
+            d.offer(2 -> c, 3 -> r)
             d.settle()
             d.dmaBeats shouldBe Vector(Vector(
-                Native(Write2, 62, 63, BigInt("aaaa0001", 16), BigInt("bbbb0002", 16), 0)))
+                Native(Write2, 62, 63, BigInt("aaaa0001", 16), BigInt("bbbb0002", 16), 0)),
+                Vector(expected(r)))
             d.gemmBeats shouldBe empty
         }
     }
@@ -355,13 +466,15 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
             val d = new Driver(dut, cfg)
             val g = qwr1(Gemm, 1, 0x77, pc = 0x90)
             val m = qwr1(Dma, 2, 0x88, pc = 0x94)
-            d.offer(0 -> g, 1 -> m)
-            // 前端 FIFO + 端点控制器 + adapter 到顶层 beat 需数拍，留 8 拍余量。
-            for (_ <- 0 until 8) d.step(gemmReady = false)
+            val gRun = run(Gemm, 0, pc = 0x98)
+            val dRun = run(Dma, 0, pc = 0x9c)
+            d.offer(0 -> g, 1 -> m, 2 -> gRun, 3 -> dRun)
+            // 队列写回落 + 取指 + 端点控制器 + adapter 到顶层 beat 需十余拍。
+            for (_ <- 0 until 40) d.step(gemmReady = false)
             d.gemmBeats shouldBe empty
-            d.dmaBeats shouldBe Vector(Vector(expected(m)))
+            d.dmaBeats shouldBe Vector(Vector(expected(m)), Vector(expected(dRun)))
             d.settle()
-            d.gemmBeats shouldBe Vector(Vector(expected(g)))
+            d.gemmBeats shouldBe Vector(Vector(expected(g)), Vector(expected(gRun)))
         }
     }
 
@@ -369,10 +482,11 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
         val cfg = QueenConfig(nativeLanes = 2)
         simulate(new QueenTop(cfg)) { dut =>
             val d = new Driver(dut, cfg)
-            val cmds = (0 until 4).map(i => qwr1(Gemm, i, 0x10 + i))
+            val cmds = Vector(qwr1(Gemm, 0, 0x10), qwr1(Gemm, 1, 0x11), qwr1(Gemm, 2, 0x12),
+                run(Gemm, 0))
             d.offer(cmds.zipWithIndex.map { case (c, i) => i -> c }: _*)
             d.settle()
-            d.gemmBeats.map(_.size) shouldBe Vector(2, 2)
+            d.gemmBeats.map(_.size) shouldBe Vector(2, 1, 1)
             d.gemmBeats.flatten shouldBe cmds.map(expected)
         }
     }
@@ -429,16 +543,20 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
         val cfg = QueenConfig()
         simulate(new QueenTop(cfg)) { dut =>
             val d = new Driver(dut, cfg)
-            d.offer(0 -> traceTag(Gemm, 0x1234, pc = 0x900),
-                1 -> traceTag(Dma, 0x5678, pc = 0x904),
-                2 -> traceTag(Sched, 0x9abc, pc = 0x908))
+            d.offer(0 -> qwr1(Gemm, 0, 0x1, pc = 0x8fc),
+                1 -> traceTag(Gemm, 0x1234, pc = 0x900),
+                2 -> run(Gemm, 0, pc = 0x902),
+                3 -> traceTag(Sched, 0x9abc, pc = 0x908))
+            d.offer(0 -> qwr1(Dma, 0, 0x2, pc = 0x910),
+                1 -> traceTag(Dma, 0x5678, pc = 0x914),
+                2 -> run(Dma, 0, pc = 0x916))
             d.settle()
             d.gemmTraces shouldBe Vector((BigInt(0x1234), BigInt(0)))
             d.dmaTraces shouldBe Vector((BigInt(0x5678), BigInt(0)))
             d.schedTraces shouldBe Vector((BigInt(0x9abc), BigInt(0)))
-            // TRACE_TAG 不进 adapter：设备侧一条命令都不该看到。
-            d.gemmBeats shouldBe empty
-            d.dmaBeats shouldBe empty
+            // TRACE_TAG 不进 adapter：设备侧只看到写与 RUN。
+            d.gemmBeats.flatten.map(_.op) shouldBe Vector(Write1, Run)
+            d.dmaBeats.flatten.map(_.op) shouldBe Vector(Write1, Run)
             d.traps shouldBe empty
             dut.io.idle.expect(true.B)
         }
@@ -529,7 +647,7 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
             d.step()
             dut.io.idle.expect(true.B)
 
-            d.offer(0 -> qwr1(Gemm, 1, 0x77, pc = 0xa0))
+            d.offer(0 -> qwr1(Gemm, 1, 0x77, pc = 0xa0), 1 -> run(Gemm, 0, pc = 0xa4))
             dut.io.idle.expect(false.B)
             d.step(gemmReady = false)
             dut.io.idle.expect(false.B)
@@ -573,14 +691,15 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
         simulate(new QueenTop(cfg)) { dut =>
             val d = new Driver(dut, cfg)
             val w = qwr1(Gemm, 3, 0x77, pc = 0xb0)
-            d.offer(0 -> waitEvent(Gemm, 5, 0x88, pc = 0xb4), 1 -> w)
+            val r = run(Gemm, 0, pc = 0xb2)
+            d.offer(0 -> waitEvent(Gemm, 5, 0x88, pc = 0xb4), 1 -> w, 2 -> r)
             d.settle()
             d.gemmBeats shouldBe empty
             dut.io.idle.expect(false.B)
             d.offer(2 -> signalEvent(5, 0x88, pc = 0xb8))
             d.settle()
             d.events(5) shouldBe BigInt(0x88)
-            d.gemmBeats shouldBe Vector(Vector(expected(w)))
+            d.gemmBeats shouldBe Vector(Vector(expected(w)), Vector(expected(r)))
             d.traps shouldBe empty
             dut.io.idle.expect(true.B)
         }
@@ -593,7 +712,7 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
             val g = qrd(Gemm, 0x10, 3, pc = 0x100)
             val s = qrd(Sched, 0x40, 4, pc = 0x104)
             d.offer(0 -> g, 1 -> s)
-            d.settle(8)
+            d.settle()
             d.gemmBeats shouldBe Vector(Vector(expected(g)))
             // SCHED 读已回，但队头是 GEMM，不得提前写回。
             d.asyncWrites shouldBe empty
@@ -624,7 +743,7 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
         simulate(new QueenTop(cfg)) { dut =>
             val d = new Driver(dut, cfg)
             d.offer(0 -> qrd(Gemm, 0x10, 5, pc = 0x120))
-            d.settle(6)
+            d.settle()
             d.asyncWrites shouldBe empty
             d.resp(gemm = Some((BigInt(0), true)))
             d.step()
@@ -644,7 +763,7 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
         simulate(new QueenTop(cfg)) { dut =>
             val d = new Driver(dut, cfg)
             d.offer(0 -> qrd(Gemm, 0x10, 3, pc = 0x130), 1 -> qrd(Gemm, 0x11, 4, pc = 0x134))
-            d.settle(6)
+            d.settle()
             d.asyncReady = false
             d.resp(gemm = Some((BigInt(0xaa), false)))
             d.resp(gemm = Some((BigInt(0xbb), false)))
@@ -655,6 +774,32 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
             d.step()
             d.step()
             d.asyncWrites shouldBe Vector((3, BigInt(0xaa)), (4, BigInt(0xbb)))
+        }
+    }
+
+    it should "keep a queued QRD in the in-flight table until it executes" in {
+        val cfg = QueenConfig(qrdDepth = 2)
+        simulate(new QueenTop(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            // WAIT 永不满足：两条 GEMM 读都停在队列里未执行，但已各占一个在途槽。
+            d.offer(0 -> waitEvent(Gemm, 5, 1, pc = 0x200), 1 -> qrd(Gemm, 0x10, 1, pc = 0x204))
+            d.offer(0 -> waitEvent(Gemm, 5, 1, pc = 0x208), 1 -> qrd(Gemm, 0x11, 2, pc = 0x20c))
+            d.settle()
+            d.gemmBeats shouldBe empty
+            d.asyncWrites shouldBe empty
+            // 两槽已满：第三条读必须被挡住，而不是入队。
+            d.offerOnce(0 -> qrd(Gemm, 0x12, 3, pc = 0x210)) shouldBe
+                Vector(false, false, false, false)
+            d.traps shouldBe empty
+
+            d.offer(0 -> signalEvent(5, 1, pc = 0x214))
+            d.settle()
+            d.gemmBeats.flatten.map(_.op) shouldBe Vector(Read, Read)
+            d.resp(gemm = Some((BigInt(0xaa), false)))
+            d.resp(gemm = Some((BigInt(0xbb), false)))
+            d.step()
+            d.step()
+            d.asyncWrites shouldBe Vector((1, BigInt(0xaa)), (2, BigInt(0xbb)))
         }
     }
 

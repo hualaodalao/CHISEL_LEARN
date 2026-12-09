@@ -19,7 +19,16 @@ class QueenDsaDecoder(val cfg: QueenConfig) extends Module {
         val qrdUsed = Input(UInt(log2Ceil(cfg.qrdDepth + 1).W))
         val qrdAlloc = Vec(cfg.instructionLanes, Valid(new QueenQrdEntry(cfg)))
         val flushing = Input(Bool())
-        val flushStart = Input(Bool())
+        // 队列 0 = GEMM、1 = DMA；基址/容量由 SCHED 寄存器区配置，软件必须在发第一条指令前写好。
+        val qBase = Input(Vec(2, UInt(cfg.xlen.W)))
+        val qCap = Input(Vec(2, UInt(log2Ceil(cfg.cmdRingDepth + 1).W)))
+        val qWptr = Output(Vec(2, UInt(log2Ceil(cfg.cmdRingDepth).W)))
+        val qRptr = Output(Vec(2, UInt(log2Ceil(cfg.cmdRingDepth).W)))
+        val qState = Output(Vec(2, UInt(3.W)))
+        val qBusErr = Output(Vec(2, Bool()))
+        val qCfgErr = Output(Vec(2, Bool()))
+        val gemmAxi = master(Axi4(cfg.memAxiConfig))
+        val dmaAxi = master(Axi4(cfg.memAxiConfig))
         val idle = Output(Bool())
     })
 
@@ -56,34 +65,35 @@ class QueenDsaDecoder(val cfg: QueenConfig) extends Module {
         batch(i).bits.rs2 := Mux(pending(i) && r2.valid, r2.bits, 0.U)
     }
 
-    // GEMM 与 DMA 各持一条私有 1R1W FIFO，存储可推断 SRAM；一侧停住只钉住自己的队列。
-    // Queue 的 useSyncReadMem 靠前瞻读地址让 SRAM 自身的输出寄存直接充当出口，
-    // 不需要额外出口寄存即维持每拍一条，故出口延迟与组合读版本相同。
-    // WriteFirst 是空队列同拍写入即可读出的前提，由库内固定，不可改。
-    private val fifoDepth = cfg.cmdRingDepth
-    private val gemmFifo = Module(new Queue(
-        Vec(cfg.instructionLanes, Valid(new QueenDsaCommand(cfg))),
-        fifoDepth, useSyncReadMem = true, hasFlush = true))
-    private val dmaFifo = Module(new Queue(
-        Vec(cfg.instructionLanes, Valid(new QueenDsaCommand(cfg))),
-        fifoDepth, useSyncReadMem = true, hasFlush = true))
+    // GEMM 与 DMA 各持一条内存队列，项落在外部内存里；一侧停住只钉住自己的队列。
+    // 准入由队列模块的 admit 给出：上游 accept 到入队有一拍延迟，admit 预留了本拍与下拍两格。
+    private val gemmQueue = Module(new QueenCmdQueueMem(cfg))
+    private val dmaQueue = Module(new QueenCmdQueueMem(cfg))
+    private val queues = Seq(gemmQueue, dmaQueue)
+    for ((q, i) <- queues.zipWithIndex) {
+        q.io.base := io.qBase(i)
+        q.io.cap := io.qCap(i)
+        q.io.flushing := io.flushing
+        io.qWptr(i) := q.io.wptr
+        io.qRptr(i) := q.io.rptr
+        io.qState(i) := Cat(q.io.empty, q.io.wrOutstanding)
+        io.qBusErr(i) := q.io.busErr
+        io.qCfgErr(i) := q.io.cfgErr
+    }
+    io.gemmAxi <> gemmQueue.io.axi
+    io.dmaAxi <> dmaQueue.io.axi
 
     private val gemmEnqValid = hasLane(batch, GEMM) && !io.flushing
     private val dmaEnqValid = hasLane(batch, DMA) && !io.flushing
-    gemmFifo.io.enq.valid := gemmEnqValid
-    gemmFifo.io.enq.bits := selectLanes(batch, GEMM)
-    dmaFifo.io.enq.valid := dmaEnqValid
-    dmaFifo.io.enq.bits := selectLanes(batch, DMA)
-    gemmFifo.io.flush.get := io.flushStart
-    dmaFifo.io.flush.get := io.flushStart
-    io.gemm <> gemmFifo.io.deq
-    io.dma <> dmaFifo.io.deq
+    gemmQueue.io.in.valid := gemmEnqValid
+    gemmQueue.io.in.bits := selectLanes(batch, GEMM)
+    dmaQueue.io.in.valid := dmaEnqValid
+    dmaQueue.io.in.bits := selectLanes(batch, DMA)
+    io.gemm <> gemmQueue.io.out
+    io.dma <> dmaQueue.io.out
 
-    // 记入本拍入队、抵扣本拍出队，使本拍释放的槽能被本拍接受的命令预约。
-    private val gemmUsed = gemmFifo.io.count - io.gemm.fire.asUInt
-    private val dmaUsed = dmaFifo.io.count - io.dma.fire.asUInt
-    private val gemmReady = (gemmUsed +& gemmEnqValid.asUInt) < fifoDepth.U
-    private val dmaReady = (dmaUsed +& dmaEnqValid.asUInt) < fifoDepth.U
+    private val gemmReady = gemmQueue.io.admit
+    private val dmaReady = dmaQueue.io.admit
 
     // SCHED never waits, so it bypasses the command FIFOs and keeps a single entry.
     private val schedValid = RegInit(false.B)
@@ -197,6 +207,6 @@ class QueenDsaDecoder(val cfg: QueenConfig) extends Module {
         io.inst(i).ready := ready(i)
     }
 
-    io.idle := gemmFifo.io.count === 0.U && dmaFifo.io.count === 0.U &&
+    io.idle := gemmQueue.io.idle && dmaQueue.io.idle &&
         !schedValid && !pending.asUInt.orR
 }
