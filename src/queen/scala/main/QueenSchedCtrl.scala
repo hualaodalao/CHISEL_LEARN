@@ -190,7 +190,8 @@ class QueenSchedCtrl(val cfg: QueenConfig) extends Module {
     private val atomicOp = MuxLookup(inst(8, 7), QueenMemOp.READ.asUInt)(Seq(
         0.U -> QueenMemOp.ATOMIC_ADD.asUInt,
         1.U -> QueenMemOp.ATOMIC_CLR.asUInt,
-        2.U -> QueenMemOp.ATOMIC_SET.asUInt)).asTypeOf(QueenMemOp())
+        2.U -> QueenMemOp.ATOMIC_SET.asUInt,
+        3.U -> QueenMemOp.ATOMIC_SWAP.asUInt)).asTypeOf(QueenMemOp())
     private val atomicStart = exec && isAtomic && !pollBusy
     private val atomicMisalign = atomicStart && rs1(1, 0) =/= 0.U
     private val memRoom = io.memUsed < cfg.memDepth.U

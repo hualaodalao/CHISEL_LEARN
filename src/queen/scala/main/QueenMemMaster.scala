@@ -2,7 +2,7 @@ import chisel3._
 import chisel3.util._
 
 object QueenMemOp extends ChiselEnum {
-    val READ, ATOMIC_ADD, ATOMIC_CLR, ATOMIC_SET = Value
+    val READ, ATOMIC_ADD, ATOMIC_CLR, ATOMIC_SET, ATOMIC_SWAP = Value
 }
 
 class QueenMemReq(val cfg: QueenConfig) extends Bundle {

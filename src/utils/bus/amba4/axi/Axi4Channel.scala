@@ -30,6 +30,7 @@ class Axi4Ax(val config: Axi4Config, val userWidth: Int, val readOnly: Boolean) 
   val user    = if (userWidth >= 0)   Some(UInt(userWidth.W))         else None
   val prot    = if (config.useProt)   Some(UInt(3.W))                 else None
   val allStrb = if (config.useAllStrb && !readOnly) Some(Bool())      else None
+  val atop    = if (config.useAtop && !readOnly) Some(UInt(6.W))      else None
 
   import Axi4.burst._
 
@@ -54,7 +55,7 @@ class Axi4Ax(val config: Axi4Config, val userWidth: Int, val readOnly: Boolean) 
       this.id -> that.id, this.region -> that.region, this.len -> that.len,
       this.size -> that.size, this.burst -> that.burst, this.lock -> that.lock,
       this.cache -> that.cache, this.qos -> that.qos, this.user -> that.user,
-      this.prot -> that.prot)
+      this.prot -> that.prot, this.atop -> that.atop)
     for ((t, b) <- pairs; tt <- t; bb <- b) tt := Axi4Priv.resized(bb, tt.getWidth)
     for (tt <- this.allStrb; bb <- that.allStrb) tt := bb
   }
@@ -387,6 +388,7 @@ object Axi4Priv {
     driveWeak(s, k, s.user, k.user, () => 0.U, true, true)
     driveWeak(s, k, s.prot, k.prot, () => "b010".U(3.W), false, true)
     driveWeak(s, k, s.allStrb, k.allStrb, () => false.B, false, true)
+    driveWeak(s, k, s.atop, k.atop, () => 0.U(6.W), false, true)
   }
 }
 

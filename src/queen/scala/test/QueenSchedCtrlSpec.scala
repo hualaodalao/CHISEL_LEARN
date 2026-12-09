@@ -277,7 +277,7 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
             val memRoom = memInflight.size < cfg.memDepth
             val expMemValid = (pollIssue || (atomicStart && !atomicMisalign)) && memRoom
             val memFire = expMemValid && memReqReady
-            val expOp = if (pollIssue) 0 else Vector(1, 2, 3, 0)(head.map(_.memOp).getOrElse(0))
+            val expOp = if (pollIssue) 0 else Vector(1, 2, 3, 4)(head.map(_.memOp).getOrElse(0))
             val expAddr = if (pollIssue) pollAddr else head.map(_.rs1).getOrElse(BigInt(0))
             val expOperand = if (pollIssue) BigInt(0) else head.map(_.rs2).getOrElse(BigInt(0))
 
@@ -626,6 +626,18 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
                 (1, BigInt(0x200c), BigInt(8)))
             d.memInflight.size shouldBe 4
             d.consumed shouldBe cmds
+        }
+    }
+
+    it should "map aux=3 to an atomic swap" in {
+        val cfg = QueenConfig()
+        simulate(new QueenSchedCtrl(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            val cmd = atomicRmw(3, 0x2010, 0x55)
+            d.cycle(Some(d.offer(0 -> cmd)))
+            d.drain()
+            d.memReqs shouldBe Vector((4, BigInt(0x2010), BigInt(0x55)))
+            d.consumed shouldBe Vector(cmd)
         }
     }
 

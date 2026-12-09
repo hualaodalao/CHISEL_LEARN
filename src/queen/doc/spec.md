@@ -168,7 +168,7 @@ Scalar Core decoder
 | QN-F019 | `SIGNAL_EVENT` | 已实现 | `inst[25]` 为 set/clr；与硬件置位同拍冲突时逐位置位优先 | 5.7 |
 | QN-F020 | `TRACE_TAG` | 部分实现 | 在端点控制器/SCHED 控制器按 lane 序消费，不停等派发，并在消费当拍吐出记录（QN-F034）；记录流下游的协议、格式与存储未定 | 5.7、接口 6.2 |
 | QN-F021 | `POLL_EQ` | 已实现 | 4-byte 对齐 32-bit 读，间隔由 SCHED `0x02 POLL_INTERVAL` 给出（复位 8，写 0 非法）；**阻塞 SCHED 派发点**直到读值相等；`0x03 POLL_TIMEOUT`（复位 0=禁用）到期报 kind=3/code=2 并中止本命令、放行派发点，是否 flush 由软件决定；不产生 CPU 可见完成通知 | 5.7 |
-| QN-F022 | `ATOMIC_RMW` | 已实现 | `aux[1:0]` 为 ADD/CLR/SET，必须映射为真实原子事务；**发出即放行**，最多 `memDepth` 笔在途；不产生 CPU 可见完成通知 | 5.7 |
+| QN-F022 | `ATOMIC_RMW` | 已实现 | `aux[1:0]` 为 ADD/CLR/SET/SWAP，必须映射为真实原子事务；**发出即放行**，最多 `memDepth` 笔在途；不产生 CPU 可见完成通知 | 5.7 |
 | QN-F023 | timeline/event 资源、双更新源与 VPU 只读查询 | 部分实现 | `QueenSyncState` 已实现 32 event group × 32 bit 与 8 timeline × 32 bit、只读视图、硬件源（同拍三端点按位或/计数相加）与软件源（逐位置位优先、自增累加、回退抑制）；软件读通路已由 SCHED `QRD` 落地（QN-F032）；VPU 查询未实现 | 5.8 |
 | QN-F024 | 完成通知计数与 level 中断 | 已移除 | V2 删除 Queen 侧通知机制：设备工作完成由设备自己的中断块上报，跨引擎条件由 event/timeline 表达。`POLL_EQ/ATOMIC_RMW` 已裁定为无 CPU 可见完成通知 | 5.8 |
 | QN-F025 | 异步 fault 汇总与恢复 | 已实现 | 只保留最新一条 `{valid, kind, endpoint, code}` + level `faultIrq`/`irq`；九源固定优先级（completion GEMM/DMA/VPU > wrErr GEMM/DMA/SCHED > 内存错误 > QRD 读错误 > timeline 回退），新错误优先于清除；清除由软件写 SCHED `0x00` 或 flush 清状态触发，顶层无 `faultClear` 端口；kind 0/1/2/3 分别为设备执行错误/写非法地址/回退/内存错误，不瓜分设备码空间；不带 pc 归因 | 5.8 |
@@ -391,7 +391,7 @@ beat 切分：一个 beat 是包内 lane 的连续切片，长度不超过 `nati
 |---|---|---|---|---|
 | 前置条件 | 已入 SCHED 暂存 | 已入 endpoint 指定队列 | 已入 SCHED 暂存；地址 4-byte 对齐 | 同左 |
 | 输入与触发 | SCHED 执行 | 在 endpoint 实际派发点执行 | SCHED 执行，间隔由配置寄存器给出（复位默认 8 周期） | SCHED 执行 |
-| 处理语义 | `inst[25]=1` 置位，`=0` 清除，作用于 `aux[4:0]` 组与 `rs1` mask | 记录 `rs1` 作为 tracing tag | 发起 32-bit 读，与 `rs2` 比较，相等即完成，否则按间隔重试 | `aux[1:0]` 为 ADD/CLR/SET，`2'b11` 保留；通过平台原子事务实现 |
+| 处理语义 | `inst[25]=1` 置位，`=0` 清除，作用于 `aux[4:0]` 组与 `rs1` mask | 记录 `rs1` 作为 tracing tag | 发起 32-bit 读，与 `rs2` 比较，相等即完成，否则按间隔重试 | `aux[1:0]` 为 ADD/CLR/SET/SWAP；通过平台原子事务实现 |
 | 输出与完成 | 更新 event；不产生 CPU 可见事件 | 在派发口消费当拍吐出 `QueenTraceRecord{swTag=rs1, hwTag=0}`；下游记录流未定 | 比较成功时消费该命令并放行后续；**不产生 CPU 可见完成通知** | 发出即消费该命令；V2 不返回旧值，不产生 CPU 可见完成通知 |
 | 边界情形 | 与硬件置位同拍冲突时逐位置位优先 | `endpoint=SCHED` 由 SCHED 控制器消费 | 阻塞 SCHED 派发点，期间不执行其它命令；失配后等满 `POLL_INTERVAL` 才重读；`POLL_TIMEOUT`（`0x03`，复位 0=禁用）到期则中止本命令并放行派发点，但在途 READ 未回时不得提前放行 | 最多 `memDepth` 笔在途；不支持一致原子的区间只能用于 non-cacheable 独占地址 |
 | 异常关联 | 10.1 | 10.1 | 未对齐不发请求，报 kind=3/code=1；总线错误 kind=3/code=0；超时 kind=3/code=2，是否 flush 由软件决定 | 同左（无超时） |

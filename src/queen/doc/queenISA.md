@@ -463,7 +463,7 @@ flag       = 0
 | `2'b00` | `ADD`: `new = old + operand` |
 | `2'b01` | `CLR`: `new = old & ~operand` |
 | `2'b10` | `SET`: `new = old \| operand` |
-| `2'b11` | Reserved |
+| `2'b11` | `SWAP`: `new = operand`（无条件覆盖） |
 
 Scheduler 必须通过具备原子语义的总线事务实现；若底层互连不支持与外部 CPU/cache 一致的 atomic，则该能力只能用于明确标记为 non-cacheable 且由 Scheduler 独占原子访问的地址区间。
 

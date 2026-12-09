@@ -37,7 +37,8 @@ class QueenMemMasterSpec extends AnyFlatSpec with Matchers with ChiselSim {
             case 0 => QueenMemOp.READ
             case 1 => QueenMemOp.ATOMIC_ADD
             case 2 => QueenMemOp.ATOMIC_CLR
-            case _ => QueenMemOp.ATOMIC_SET
+            case 3 => QueenMemOp.ATOMIC_SET
+            case _ => QueenMemOp.ATOMIC_SWAP
         }
 
         def cycle(req: Option[Req] = None, resp: Option[Resp] = None): Boolean = {

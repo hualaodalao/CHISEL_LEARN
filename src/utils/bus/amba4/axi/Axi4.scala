@@ -65,7 +65,9 @@ case class Axi4Config(addressWidth : Int,
                       readIssuingCapability     : Int = -1,
                       writeIssuingCapability    : Int = -1,
                       combinedIssuingCapability : Int = -1,
-                      readDataReorderingDepth   : Int = -1) {
+                      readDataReorderingDepth   : Int = -1,
+                      // AXI5 原子事务：仅 AW 通道带 6 位 atop，AXI4 互联上保持关闭。
+                      useAtop       : Boolean = false) {
 
   def useWid = withAxi3
   def useArUser = arUserWidth >= 0
