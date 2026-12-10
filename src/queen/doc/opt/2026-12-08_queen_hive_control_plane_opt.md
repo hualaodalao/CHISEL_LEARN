@@ -50,7 +50,7 @@
 | 编号 | 修改项 | 期次 | 同期依赖 | 状态 | 计划 | 最后更新 | 下一步 / 备注 |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | Q-2 | QRD 出错也应答，回 `0xdeadbeef`，错误走中断 | P2 | S-2 | 已完成（Queen 侧） | §5.3 | 2026-12-09 | RTL 已合入（`73b424a`），三份文档的读错误写回描述已同步；S-2 由 Score 侧自行修改 |
-| Q-3 | 指令队列从片上 FIFO 改为内存队列（按 endpoint 分 GEMM/DMA 两条）；访存口升 AXI4（可选 AXI5 ATOP） | P3 | S-3、S-4（按需） | 已完成（Queen 侧） | §5.4 | 2026-12-10 | 阶段 A–G 全部落地：`QueenCmdQueueMem` ×2 接入 `QueenDsaDecoder`、`QueenMemArbiter` 三主口两级仲裁、`0x70..0x78` 寄存器与 fault kind=5 code 0/1、QRD 在途表按系统内总数准入（阶段 E）、三份文档同步（阶段 G）。D-8 越权（`0x80+s SRC_ALLOW`）已落地（阶段 F 第 2 条）。剩余待落实：§6 C-7（与 coralnpu_google 的顶层端口对齐，属 Score 侧集成，不在本仓范围） |
+| Q-3 | 指令队列从片上 FIFO 改为内存队列（按 endpoint 分 GEMM/DMA 两条）；访存口升 AXI4（可选 AXI5 ATOP） | P3 | S-3、S-4（按需） | 已完成（Queen 侧） | §5.4 | 2026-12-09 | 阶段 A–G 全部落地：`QueenCmdQueueMem` ×2 接入 `QueenDsaDecoder`、`QueenMemArbiter` 三主口两级仲裁、`0x70..0x78` 寄存器与 fault kind=5 code 0/1、QRD 在途表按系统内总数准入（阶段 E）、三份文档同步（阶段 G）。**D-8 越权（`SRC_ALLOW`）暂缓**：`numSources` 与 `QueenIssue.source` 均不存在，`cap = 0` 时队列表现为「不准入」，而非计划中的「丢弃并报 kind=5/code 2」。剩余待落实：§6 C-7（与 coralnpu_google 的顶层端口对齐，属 Score 侧集成，不在本仓范围） |
 | Q-4 | SCHED 事件区加 APB4 从口，只开放置位 | P4 | 无 | 已完成（Queen 侧） | §5.5 | 2026-12-09 | 新增 `QueenEventSlave`（APB4 从口，只解码 `0x40..0x5F` 写 1 置位、PSTRB 掩码、读与窗外写回 `PSLVERR` 且无副作用），`QueenTop` 新增 `eventApb` 端口并把它的置位作为第三个置位源并入 `QueenSyncState`（`io.remote`，与本地清零同拍时逐位取置位优先，flush 仍清零）；`spec.md` 升 `v9.0.0`（QN-F036）、`queenISA.md`/`queenHarewareInterface.md` 同步；`*Queen*` 194 项全绿 |
 | Q-5 | 指令按 endpoint 进队列；`POLL_EQ`、`ATOMIC_RMW`、`SIGNAL_*` 的 endpoint 合法性放开 | P3 | S-6 | 已完成（Queen 侧） | §5.6 | 2026-12-09 | 新增 `QueenEndpointSync`（每端点一套执行点，接在队列读侧与 `QueenEndpointCtrl` 之间）；`QueenDsaDecoder` 放开 `POLL_EQ`(6)/`ATOMIC_RMW`(8) 为 GEMM/DMA、`SIGNAL_*`(3/4) 为三端点；`QueenSchedCtrl` 剥离 `POLL_EQ`/`ATOMIC_RMW` 并删除 `0x02`/`0x03`，保留 `SIGNAL_*` 执行；`QueenSyncState.io.sw` 改三路、`remote` 之外的 timeline 冲突报 kind=2；`0x300..0x3FF` 队列侧窗口落地（`0x300+0x10q`/`0x301+0x10q`，`0x320..0x36F` 预留）；两条队列共用一个 `QueenMemMaster`（`RRArbiter` + `pollOwner`）。S-6 由 Score 侧自行修改 |
 | Q-6 | 循环机制（每轮给参与寄存器加步长再 `RUN`） | P3 | Q-3、Q-5 | 机制 TBD | §5.7 | 2026-12-08 | 另出 `doc/opt/<日期>_queen_loop_mechanism_opt.md`；本文件只保留边界约束 |
@@ -68,7 +68,7 @@
 | D-5 | `RUN`/`QRD` 的应答时刻 | 已裁定 | 写侧收下即应答（`inst.fire` 语义不变）；`QRD` 由读侧执行后经 `asyncRd` 应答 | §5.4 阶段 B 第 4 条 | 2026-12-08 |
 | D-6 | QRD 在途表分配时机 | 已裁定 | 仍在 accept 时分配；`qrdDepth` 成为系统内 QRD 总数上限 | §5.4 阶段 E | 2026-12-08 |
 | D-7 | 队列基址/容量配置寄存器 | 已裁定 | `0x70..0x78`（`Q_BASE_*`/`Q_CAP_*`/`Q_WPTR_*`/`Q_RPTR_*`/`Q_OSTATE`），只能 QWR1 访问；新增 fault kind=5（code 0 队列访存错误 / 1 配置非法 / 2 越权） | §5.4 阶段 F | 2026-12-08 |
-| D-8 | 多 Score 越权检测 | 已裁定 | `0x80 + s` `SRC_ALLOW[s]`（bit0 GEMM、bit1 DMA，SCHED 恒允许，复位全 1）；accept 时判定，越权指令不入队并报 kind=5/code 2 | §5.4 阶段 F（已落地） | 2026-12-10 |
+| D-8 | 多 Score 越权检测 | 已裁定 | `0x80 + s` `SRC_ALLOW[s]`（bit0 GEMM、bit1 DMA，SCHED 恒允许，复位全 1）；accept 时判定，越权指令不入队并报 kind=5/code 2 | §5.4 阶段 F | 2026-12-08 |
 | D-9 | `POLL_INTERVAL`/`POLL_TIMEOUT` 归属 | 已裁定 | 每端点一份，落在该队列的 Queen 内部寄存器窗口 `0x300 + 0x10q`；SCHED 的 `0x02`/`0x03` 随之删除 | §5.6 步骤 3–5 | 2026-12-08 |
 | D-10 | `QueenSyncState.io.sw` 多源合并 | 已裁定 | 三路输入；event 同组按位或后沿用置位优先；timeline 自增按次累加，同拍多路显式赋值同一 timeline 时抑制更新并报 kind=2 | §5.6 步骤 6 | 2026-12-08 |
 | D-11 | 删除 `0x6C` 后的读行为 | 已裁定 | 报 `err=1`、`data=0`（与「其余地址读回 err」一致） | §5.8 步骤 4 | 2026-12-08 |
@@ -209,7 +209,7 @@
 | D-5 | `RUN`/`QRD` 的应答时刻 | 写侧收下即应答（`inst.fire` 语义不变）；`QRD` 由读侧执行后经 `asyncRd` 应答 | §5.4 阶段 B 第 4 条 |
 | D-6 | QRD 在途表分配时机 | 仍在 accept 时分配；`qrdDepth` 成为系统内 QRD 总数上限 | §5.4 阶段 E |
 | D-7 | 队列基址/容量配置寄存器 | `0x70..0x78`（`Q_BASE_*`/`Q_CAP_*`/`Q_WPTR_*`/`Q_RPTR_*`/`Q_OSTATE`），只能 QWR1 访问；新增 fault kind=5（code 0 队列访存错误 / 1 配置非法 / 2 越权） | §5.4 阶段 F |
-| D-8 | 多 Score 越权检测 | `0x80 + s` `SRC_ALLOW[s]`（bit0 GEMM、bit1 DMA，SCHED 恒允许，复位全 1）；accept 时判定，越权指令不入队并报 kind=5/code 2 | §5.4 阶段 F（已落地） |
+| D-8 | 多 Score 越权检测 | `0x80 + s` `SRC_ALLOW[s]`（bit0 GEMM、bit1 DMA，SCHED 恒允许，复位全 1）；accept 时判定，越权指令不入队并报 kind=5/code 2 | §5.4 阶段 F |
 | D-9 | `POLL_INTERVAL`/`POLL_TIMEOUT` 归属 | 每端点一份，落在该队列的 Queen 内部寄存器窗口 `0x300 + 0x10q`；SCHED 的 `0x02`/`0x03` 随之删除 | §5.6 步骤 3–5 |
 | D-10 | `QueenSyncState.io.sw` 多源合并 | 三路输入；event 同组按位或后沿用置位优先；timeline 自增按次累加，同拍多路显式赋值同一 timeline 时抑制更新并报 kind=2 | §5.6 步骤 6 |
 | D-11 | 删除 `0x6C` 后的读行为 | 报 `err=1`、`data=0`（与「其余地址读回 err」一致） | §5.8 步骤 4 |
@@ -359,7 +359,7 @@
 | `0x78` | `Q_OSTATE` | RO | 在途写计数与队列空标志（调试用；正常运行不轮询） |
 | `0x80 + s` | `SRC_ALLOW[s]` | RW | 来源 s 的越权掩码：bit0 允许 GEMM、bit1 允许 DMA；SCHED 恒允许；复位全 1 |
 
-2. 越权处理（已落地，2026-12-10）：在 accept 时判定；越权指令**不入队、直接丢弃**并报 fault kind=5/code 2。`QueenConfig` 新增 `numSources`（默认 1）与 `sourceWidth`，`QueenIssue` 新增 `source` 字段，`QueenSchedCtrl` 持 `0x80+s SRC_ALLOW[s]`（QWR1 专用、复位全 1）并驱动 `QueenDsaDecoder.io.srcAllow`。判定条件：来源掩码未覆盖该端点、来源编号越界（`>= numSources`，按全 0 掩码处理，含 `numSources = 1` 时 `source = 1`）、或该队列 `Q_CAP_* = 0`——三者都算越权。越权 lane 照常 `fire`（否则发起方会一直等 `ready`），但不入队、不开/关组；被丢弃的 `QRD` 按 `dummy` 分配，在途表立即回 `0xdeadbeef` 退休且不报 `rdError`，避免发起方等写回。`numSources = 1` 且 `source = 0` 时掩码复位全 1，行为与现状一致。`cfgErr`（基址未对齐 / 容量超限 / 地址越界）仍保持原有的「不准入 + kind=5/code 1」，不重复报越权。
+2. 越权处理：在 accept 时判定；越权指令**不入队、直接丢弃**并报 fault（来源契约要求报 fault）。`numSources = 1` 时掩码复位全 1，行为与现状一致。**当前暂缓**（2026-12-09）：`QueenConfig` 没有 `numSources`、`QueenIssue` 没有 `source` 字段，`SRC_ALLOW` 无从判定；已落地的是「`Q_CAP_* = 0` 时该队列不准入」，即 CPU 会一直等 `ready`，与本条计划的「丢弃并报 kind=5/code 2」不同。
 3. 顺序约定：这些寄存器在 SCHED 空间，与 GEMM/DMA 队列之间**没有顺序保证**（QWR/QRD 走 SCHED 通路，队列指令走各自端点队列），因此软件必须在该队列发第一条指令之前完成基址/容量/`SRC_ALLOW` 配置；运行中改配置需要软件自行保证队列已空。`queenISA.md` 需写明这条约定。
 4. 新增 fault kind=5「指令队列」（`faultKindWidth = 3`，kind 0..4 已用，5 空闲）：
    - code 0：队列内存读写总线错误；
@@ -381,8 +381,7 @@
 | 新增 `QueenCmdQueueMem.scala` | 内存队列：指针、在途写表、边界提交、配置口、越权 |
 | `QueenDsaDecoder.scala` | 两条 `Queue` → `QueenCmdQueueMem`；准入、flush、idle、越权检查 |
 | `QueenMemMaster.scala` | 32 位单通道 → AXI4 主口前端（已落地）；`ATOMIC_SWAP`；`extAtomic` 双路径（ATOP / 读-改-写）；D-18 的 ID、退休、同地址保护与 AW/W 配对 |
-| `QueenConfig.scala` | `cmdRingDepth` 语义/删除；新增 `memDataBits`、`extAtomic`、`memIdWidth`、`memAxiConfig`（不新增 `memOutstanding`）、`numSources`/`sourceWidth`（D-8） |
-| `QueenCpuInterface.scala` | `QueenIssue` 新增 `source` 字段（越权判定按它查 `SRC_ALLOW`） |
+| `QueenConfig.scala` | `cmdRingDepth` 语义/删除；新增 `memDataBits`、`extAtomic`、`memIdWidth`、`memAxiConfig`（不新增 `memOutstanding`） |
 | `QueenTop.scala` | AXI4 主口端口（可选 ATOP）、两级仲裁、idle/drained/disturb、kind=5 fault 源 |
 | `QueenSchedCtrl.scala` | 新增 `0x70..0x78`、`0x80+s` 寄存器区与读写合法性 |
 | `src/utils/bus/amba4/axi/Axi4.scala` | `Axi4Config` 新增 `useAtop`，`Axi4Aw` 新增可选 `atop: UInt(6.W)`（AXI4 模式不驱动） |
@@ -585,4 +584,3 @@
 | 2026-12-09 | DEL-1 落地并转「已完成（Queen 侧）」：`QueenSchedCtrl` 删除 `0x6C` 的读通路与 `io.idleIn`，`QueenTop` 删除 `idleIn` 驱动，模块级 `io.idle` 保留；`0x6C` 归入保留地址（读 `err=1`/`data=0`）；`spec.md`/`queenISA.md`/`queenHarewareInterface.md` 删去 `IDLE` 寄存器描述并改写软件判空方式（改用设备中断或 flush 的 `flushAck`）；`QueenSchedCtrlSpec`/`QueenTopSpec` 同步 |
 | 2026-12-09 | Q-4 落地并转「已完成（Queen 侧）」：新增 `QueenEventSlave` 与 `QueenEventSlaveSpec`（4 项），`QueenSyncState` 增加 `io.remote` 远端置位源（`QueenSyncStateSpec` 补 2 项并把随机用例扩到三源），`QueenTop` 新增 `eventApb` 从口并接线（`QueenTopSpec` 补 1 项端到端，`QueenConfigPathSpec` 的封装补从口空闲绑定）；`spec.md` 升 `v9.0.0` 并新增 QN-F036、`queenISA.md` §11/§18、`queenHarewareInterface.md` §7/§12/§15 同步；`*Queen*` 194 项全绿 |
 | 2026-12-09 | Q-5 落地并转「已完成（Queen 侧）」：新增 `QueenEndpointSync`（每端点一套执行点，接在队列读侧与 `QueenEndpointCtrl` 之间，含 poll 状态机、超时中止、atomic 发出即放行、`0x300..0x3FF` 队列侧窗口拦截与 `QRD` 直接应答）与 `QueenEndpointSyncSpec`（15 项，含随机流量）；`QueenDsaDecoder` 放开 `POLL_EQ`(6)/`ATOMIC_RMW`(8) 为 GEMM/DMA、`SIGNAL_*`(3/4) 为三端点；`QueenSchedCtrl` 剥离 `POLL_EQ`/`ATOMIC_RMW` 执行并删除 `0x02`/`0x03`；`QueenSyncState.io.sw` 改三路、同拍多路显式赋值冲突报 kind=2；`QueenTop` 接两个执行点、两条队列共用一个 `QueenMemMaster`（`RRArbiter` + `pollOwner` 在途归属）、kind=3 fault endpoint 改为实际端点。**与 §5.6 步骤 5 的口径差异**：步骤 5 写「剥离 `POLL_EQ`/`ATOMIC_RMW`/`SIGNAL_*`」，但步骤 1/2/6 与 D-10 要求 `SIGNAL_* endpoint=SCHED` 合法，实施时 SCHED 保留 `SIGNAL_*` 执行、只剥离 `POLL_EQ`/`ATOMIC_RMW`。修 `QueenSyncState.io.timelineErrId` 空闲值（`PriorityEncoder` 无命中时返回末位）。`queenISA.md`/`queenHarewareInterface.md`/`spec.md` 已同步。S-6 由 Score 侧自行修改 |
-| 2026-12-10 | D-8 越权检测落地：`QueenConfig` 新增 `numSources`/`sourceWidth`，`QueenIssue` 新增 `source`，`QueenSchedCtrl` 新增 `0x80+s SRC_ALLOW[s]`（QWR1 专用、复位全 1）并输出 `io.srcAllow`，`QueenDsaDecoder` 在 accept 时判定越权（掩码未覆盖该端点 / 来源编号越界 / `Q_CAP_* = 0`），越权 lane 照常 accept 但不入队、不开/关组，被丢弃的 `QRD` 按 `dummy` 分配并回 `0xdeadbeef` 退休，`QueenTop` 新增两个 kind=5/code 2 fault 源。`cfgErr` 仍保持「不准入 + kind=5/code 1」。`QueenDsaDecoderSpec`/`QueenSchedCtrlSpec`/`QueenTopSpec`/`QueenConfigPathSpec` 同步并新增越权用例；四份文档同步 |

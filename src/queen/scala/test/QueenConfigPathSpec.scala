@@ -305,10 +305,7 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
         private val mem = mutable.Map.empty[BigInt, BigInt]
         private val slave = new AxiSlave(dut.io.memAxi, mem)
 
-        dut.io.inst.foreach { p =>
-            p.valid.poke(false.B); p.bits.inst.poke(0.U); p.bits.pc.poke(0.U)
-            p.bits.source.poke(0.U)
-        }
+        dut.io.inst.foreach { p => p.valid.poke(false.B); p.bits.inst.poke(0.U); p.bits.pc.poke(0.U) }
         dut.io.regRead.foreach { p => p.valid.poke(false.B); p.bits.poke(0.U) }
         dut.io.gemmStartReady.poke(true.B)
         dut.io.dmaStartReady.poke(true.B)
@@ -349,7 +346,6 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
                     dut.io.inst(i).valid.poke(c.nonEmpty.B)
                     dut.io.inst(i).bits.inst.poke(c.map(_.inst).getOrElse(BigInt(0)).U)
                     dut.io.inst(i).bits.pc.poke(c.map(_.pc).getOrElse(BigInt(0)).U)
-                    dut.io.inst(i).bits.source.poke(0.U)
                 }
                 dut.io.trap.valid.expect(false.B)
                 accepted = Vector.tabulate(lanes) { i =>

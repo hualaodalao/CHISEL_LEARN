@@ -80,18 +80,15 @@ GEMM/DMA 两条端点队列是**内存队列**：CPU 发出的指令先写进软
 | :--- | :--- | :--- | :--- |
 | `0x70` | `Q_BASE_GEMM` | RW | 队列基址（字节），低 6 位必须为 0（64 字节对齐） |
 | `0x71` | `Q_BASE_DMA` | RW | 同上 |
-| `0x72` | `Q_CAP_GEMM` | RW | 容量（项数），0 = 该队列禁用（该端点指令按来源越权丢弃并报 kind=5/code 2） |
+| `0x72` | `Q_CAP_GEMM` | RW | 容量（项数），0 = 该队列不准入 |
 | `0x73` | `Q_CAP_DMA` | RW | 同上 |
 | `0x74..0x77` | `Q_WPTR_*` / `Q_RPTR_*` | RO | 已提交写指针 / 读指针，调试用 |
 | `0x78` | `Q_OSTATE` | RO | 队列状态（`{empty, wrOutstanding}`，3 bit；地址 bit0 选队列，故该地址恒给 GEMM 队列），调试用，正常运行不轮询 |
-| `0x80 + s` | `SRC_ALLOW[s]` | RW | 来源越权掩码，复位全 1；bit0 允许 GEMM、bit1 允许 DMA，SCHED 恒允许；只取 `rs1[1:0]` |
 
 - 这组寄存器在 SCHED 地址空间，**只能由 `QWR1` 访问**：`QWR2` 的 `regBase` 只有 6 位（覆盖 `0x00..0x3F`），够不到该区；用 `QWR2` 指向该区按非法写地址报 `wrErr`。`0x74..0x78` 是只读观测寄存器，写一律报 `wrErr`。
-- 复位后 `Q_BASE_*`/`Q_CAP_*` 全为 0，两条队列都「禁用」：CPU 发 GEMM/DMA 指令**照常 fire 但被丢弃**，报 kind=5/code 2（不阻塞 CPU，也不入队）；`SRC_ALLOW[*]` 复位为全 1，即默认放行所有来源。
+- 复位后 `Q_BASE_*`/`Q_CAP_*` 全为 0，两条队列都「不准入」：CPU 发 GEMM/DMA 指令会一直等前端 ready，不报错也不丢指令。
 - **顺序约定**：这些寄存器走 SCHED 通路，与 GEMM/DMA 队列指令之间**没有顺序保证**。软件必须在该队列发出第一条指令之前完成基址与容量配置；运行中改配置需自行保证该队列已空。
 - 配置非法（基址未 64 字节对齐、`基址 + 容量 × 64` 越出地址空间、容量超过 `QueenConfig.cmdRingDepth`）时该队列不发任何总线请求，并报 kind=5/code 1。
-
-**来源越权**：每条指令带一个来源编号 `source`（位宽 `max(1, log2Ceil(numSources))`），Queen 在前端接受时按 `SRC_ALLOW[source]` 判定——掩码未覆盖该端点、来源编号超出 `numSources`、或该端点 `Q_CAP_* = 0`，都算越权。越权 lane **照常 fire**（否则发起方会一直等 ready）但不入队、不开/关配置组，只报一条 kind=5/code 2 的 fault（endpoint 为被拒端点）；被丢弃的 `QRD` 会立即经 `asyncRd` 写回 `0xdeadbeef` 且不记读错误。fault 不带 pc，软件无法按指令归因。
 
 **提交边界**：队列项只有在**同一项里含 `RUN`（`QCTRL cmd=4'b1001`）或 `QRD`** 时，才会在它的写响应返回后提交给读侧；一个既无 `RUN` 也无 `QRD` 的项永远不会被取指执行。因此**每组配置写必须以一条 `RUN`（或 `QRD`）收尾**——边界项把它之前的项一并提交。
 
@@ -603,9 +600,8 @@ kind=5「指令队列」是内存队列引入的异步错误来源（`faultKindW
 | :---: | :--- | :--- |
 | 0 | 队列内存读写总线错误 | 0 = GEMM 队列、1 = DMA 队列 |
 | 1 | 队列配置非法（基址未 64 字节对齐、`基址 + 容量 × 64` 越界、容量超过 `cmdRingDepth`） | 3 = SCHED |
-| 2 | 来源越权（`SRC_ALLOW[source]` 未覆盖该端点、来源编号超出 `numSources`，或该端点 `Q_CAP_* = 0`） | 0 = GEMM、1 = DMA（被拒端点） |
 
-kind=5/code 1 是配置电平，只在它拉高的那一拍上报一次；软件改对配置前不会重复触发。kind=5/code 2 在越权 lane 被接受的那一拍上报，被丢弃的指令不会入队、也不会再产生任何后续错误。
+kind=5/code 1 是配置电平，只在它拉高的那一拍上报一次；软件改对配置前不会重复触发。
 
 **kind=5/code 0 的软件恢复约定**：该错误发生在队列写侧已经应答之后——CPU 侧 ROB 项早已退休，软件拿不到同步异常，只能接受中断恢复：
 
@@ -691,9 +687,8 @@ void queen_queue_config(unsigned endpoint, uint32_t base, uint32_t cap);
 33. 验证两侧四相握手：`req` 拉起后必须等 `ack` 拉起才落下，`ack` 再随 `req` 落下；设备侧两路 `flushReq/flushAck` 都走完才进入排空。
 34. 验证 flush 期间前端接受并丢弃（合法指令照常 fire、不入队、不派发），在途与新收 `QRD` 一律以 `asyncRd` 回 `data=0xdeadbeef`（`rd=x0` 不回写）、不记 fault，迟到 completion 不置同步状态也不记 fault。
 35. 验证 `flushAck` 只在内部全排空、两设备 `deviceIdle` 且连续 `flushQuietCycles` 拍无扰动后拉起；静默窗内 CPU 再发指令须重新计数；`flushReq` 有效期间 Queen 全程停在 flush 态（`idle=0`、新 QRD 仍回 dummy）；完成后 event/timeline/fault/openGroup 清零而 `POLL_INTERVAL` 保持。
-36. 验证内存队列的配置顺序：先写 `Q_BASE_*`/`Q_CAP_*` 再发该端点第一条指令；未配置（复位值 0）时该端点指令照常 fire 但被丢弃并报 kind=5/code 2；配置非法时报 kind=5/code 1 且该队列不发任何总线请求。
+36. 验证内存队列的配置顺序：先写 `Q_BASE_*`/`Q_CAP_*` 再发该端点第一条指令；未配置（复位值 0）时该端点 ready 恒为 0、指令不丢不报；配置非法时报 kind=5/code 1 且该队列不发任何总线请求。
 37. 验证提交边界：既无 `RUN` 也无 `QRD` 的队列项永不被取指派发；含边界的项在写响应返回后才提交，边界之前的项一并提交；读侧不取未提交段。
 38. 验证写侧应答即退休：GEMM/DMA 指令在写侧收下当拍即应答；写内存阶段的总线错误报 kind=5/code 0（endpoint 0=GEMM 队列、1=DMA 队列），软件按 16.3 的流程 flush 并重新提交。
 39. 验证 `POLL_EQ`/`ATOMIC_RMW` 在共享内存主接口上严格优先于两条队列的写侧与取指，且无硬件保底；软件侧按 13 章的下限约定设置 `POLL_INTERVAL` 后，队列取指不被饿死。
 40. 验证事件区总线从口：写 `0x40..0x5F` 按写 1 置位、字节使能之外的字节不生效、写 0 与窗口外地址无副作用且回 `PSLVERR`、读访问回 `PSLVERR`；远端置位与 `SIGNAL_EVENT flag=0` 同拍逐位置位优先，与硬件完成源同拍按位或；flush 后清零。
-41. 验证来源越权：`SRC_ALLOW[s]` 复位全 1、只能由 `QWR1` 写（`QWR2` 与窗口外地址报 `wrErr`/读 `err=1`）；掩码未覆盖该端点、来源编号超出 `numSources`、或该端点 `Q_CAP_* = 0` 时，越权 lane 照常 fire 但不入队、不开/关配置组，并报 kind=5/code 2（endpoint 为被拒端点）；被丢弃的 `QRD` 立即以 `asyncRd` 写回 `0xdeadbeef` 且不记 kind=4。

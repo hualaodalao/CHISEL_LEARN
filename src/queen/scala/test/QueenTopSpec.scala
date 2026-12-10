@@ -20,8 +20,7 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
     private val Read = 2
     private val Run = 3
 
-    private case class Cmd(inst: BigInt, rs1: BigInt = 0, rs2: BigInt = 0, pc: BigInt = 0,
-                           source: Int = 0) {
+    private case class Cmd(inst: BigInt, rs1: BigInt = 0, rs2: BigInt = 0, pc: BigInt = 0) {
         def endpoint: Int = ((inst >> 30) & 3).toInt
         def funct3: Int = ((inst >> 12) & 7).toInt
         def isRun: Boolean = funct3 == 3 && ((inst >> 26) & 15).toInt == 9
@@ -175,7 +174,6 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
 
         dut.io.inst.foreach { p =>
             p.valid.poke(false.B); p.bits.inst.poke(0.U); p.bits.pc.poke(0.U)
-            p.bits.source.poke(0.U)
         }
         dut.io.regRead.foreach { p => p.valid.poke(false.B); p.bits.poke(0.U) }
         dut.io.gemm.ready.poke(false.B)
@@ -241,7 +239,6 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
                     dut.io.inst(i).valid.poke(c.nonEmpty.B)
                     dut.io.inst(i).bits.inst.poke(c.map(_.inst).getOrElse(BigInt(0)).U)
                     dut.io.inst(i).bits.pc.poke(c.map(_.pc).getOrElse(BigInt(0)).U)
-                    dut.io.inst(i).bits.source.poke(c.map(_.source).getOrElse(0).U)
                 }
                 accepted = Vector.tabulate(lanes) { i =>
                     packet(i).nonEmpty && dut.io.inst(i).ready.peek().litToBoolean
@@ -966,59 +963,6 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
             d.asyncWrites shouldBe Vector((6, BigInt(3)))
             dut.io.faultValid.expect(false.B)
             d.traps shouldBe empty
-        }
-    }
-
-    it should "drop a source-violating lane and latch a kind-5 code-2 fault" in {
-        val cfg = QueenConfig()
-        simulate(new QueenTop(cfg)) { dut =>
-            val d = new Driver(dut, cfg)
-            // SRC_ALLOW[0] 只留 bit0：来源 0 不许再发 DMA。
-            d.offer(0 -> qwr1(Sched, 0x80, 1, pc = 0x300))
-            d.settle()
-            d.offer(0 -> qwr1(Dma, 0, 0x77, pc = 0x304))
-            d.settle()
-            d.dmaBeats shouldBe empty
-            d.gemmBeats shouldBe empty
-            d.traps shouldBe empty
-            dut.io.faultValid.expect(true.B)
-            dut.io.faultKind.expect(5.U)
-            dut.io.faultEndpoint.expect(Dma.U)
-            dut.io.faultCode.expect(2.U)
-            dut.io.idle.expect(true.B)
-        }
-    }
-
-    it should "answer a source-violating QRD with the sentinel writeback" in {
-        val cfg = QueenConfig()
-        simulate(new QueenTop(cfg)) { dut =>
-            val d = new Driver(dut, cfg)
-            d.offer(0 -> qwr1(Sched, 0x80, 1, pc = 0x310))
-            d.settle()
-            d.offer(0 -> qrd(Dma, 0x10, 4, pc = 0x314))
-            d.settle()
-            d.dmaBeats shouldBe empty
-            d.traps shouldBe empty
-            d.asyncWrites shouldBe Vector((4, BigInt("deadbeef", 16)))
-            dut.io.faultKind.expect(5.U)
-            dut.io.faultEndpoint.expect(Dma.U)
-            dut.io.faultCode.expect(2.U)
-        }
-    }
-
-    it should "treat a zero-capacity queue as a source violation" in {
-        val cfg = QueenConfig()
-        simulate(new QueenTop(cfg)) { dut =>
-            val d = new Driver(dut, cfg)
-            d.configureQueues(cap = 0)
-            d.offer(0 -> qwr1(Gemm, 0, 0x11, pc = 0x320))
-            d.settle()
-            d.gemmBeats shouldBe empty
-            d.traps shouldBe empty
-            dut.io.faultValid.expect(true.B)
-            dut.io.faultKind.expect(5.U)
-            dut.io.faultEndpoint.expect(Gemm.U)
-            dut.io.faultCode.expect(2.U)
         }
     }
 }

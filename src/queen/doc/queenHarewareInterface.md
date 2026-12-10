@@ -63,9 +63,8 @@ Queen CPU 接口沿用 Scalar Core 到 VPU 接口的基本形状，但两者是�
 
 ```scala
 class QueenIssue(cfg: QueenConfig) extends Bundle {
-  val pc     = UInt(cfg.pcWidth.W)
-  val inst   = UInt(32.W)
-  val source = UInt(cfg.sourceWidth.W)  // 发起来源编号，越权判定按它查 SRC_ALLOW
+  val pc   = UInt(cfg.pcWidth.W)
+  val inst = UInt(32.W)
 }
 ```
 
@@ -310,9 +309,7 @@ GEMM/DMA 内存队列的外部可见契约：
 
 ```text
 队列项      : 定长 64 字节；lane i 占 12 字节（inst/rs1/rs2），偏移 48 处 4 字节 valid 掩码
-基址/容量   : SCHED 0x70..0x73（QWR1 only）；Q_CAP_* = 0 → 队列禁用，该端点指令按来源越权丢弃并报 kind=5/code 2
-越权        : accept 时按 SRC_ALLOW[source]（SCHED 0x80+s）判定；越权 lane 照常 fire 但不入队、不动 openGroup
-              被丢弃的 QRD 按 dummy 分配，立即回 0xdeadbeef 退休且不报 rdError
+基址/容量   : SCHED 0x70..0x73（QWR1 only）；Q_CAP_* = 0 → 队列禁用，该端点 lane ready 恒 0
 提交边界    : 队列项含 RUN（funct3==3 && cmd==9）或 QRD（funct3==2）才算边界
               只有边界项的 B 响应返回后已提交写指针才推进；无边界项永不取指
 读侧        : 在途读深度 1（不预取），一次一项（memDataBits=256 时 2 拍）
@@ -838,8 +835,8 @@ fault 汇总必须满足：
 - fault 状态保持到软件写 SCHED `0x00`、flush 清状态或 reset；
 - faultIrq 为 level-sensitive，等于 fault valid；
 - 新到达的错误覆盖旧记录；同拍新错误优先于软件清除；
-- 同拍多源按固定优先级取一条：`completion(GEMM) > completion(DMA) > completion(VPU) > wrErr(GEMM) > wrErr(DMA) > wrErr(SCHED) > 内存错误 > QRD 读错误 > timeline 回退 > 队列总线错误(GEMM) > 队列总线错误(DMA) > 队列配置非法(GEMM) > 队列配置非法(DMA) > 来源越权(GEMM) > 来源越权(DMA)`；
-- `code` 的含义由 `kind` 决定：kind=0 时原样透传设备私有码，kind=1 时为 0，kind=2 时为 timeline ID，kind=3 时 0=总线错误、1=地址未对齐、2=`POLL_EQ` 超时；kind=4 时恒 0（设备只回一个 err 位，没有更多码），endpoint 为读来源；**kind=5 时 0=队列访存总线错误、1=队列基址/容量配置非法、2=来源越权**，endpoint 0/1 指 GEMM/DMA 队列（code 2 时为被拒端点）、3 指配置类。Queen 不瓜分设备码空间；
+- 同拍多源按固定优先级取一条：`completion(GEMM) > completion(DMA) > completion(VPU) > wrErr(GEMM) > wrErr(DMA) > wrErr(SCHED) > 内存错误 > QRD 读错误 > timeline 回退 > 队列总线错误(GEMM) > 队列总线错误(DMA) > 队列配置非法(GEMM) > 队列配置非法(DMA)`；
+- `code` 的含义由 `kind` 决定：kind=0 时原样透传设备私有码，kind=1 时为 0，kind=2 时为 timeline ID，kind=3 时 0=总线错误、1=地址未对齐、2=`POLL_EQ` 超时；kind=4 时恒 0（设备只回一个 err 位，没有更多码），endpoint 为读来源；**kind=5 时 0=队列访存总线错误、1=队列基址/容量配置非法**，endpoint 0/1 指 GEMM/DMA 队列、3 指配置类。Queen 不瓜分设备码空间；
 - 队列 `cfgErr` 是电平，**只在其上升沿报一次**，否则软件永远清不掉这条 fault；
 - 不带 pc/sequence 归因：命令级归因信息在 completion 的 trace 上下文（`swTag/hwTag`）里，由未来的 Queen trace 管理消费；
 - fault 管理寄存器访问不受 endpoint WAIT/FENCE 阻塞；
@@ -908,7 +905,6 @@ elaboration 阶段至少检查：
 - `memDataBits = 256`：AXI4 数据位宽，同时决定一条 64 字节队列项占几拍。
 - `extAtomic = false`：`true` 时原子指令作为 AXI5 ATOP 事务直接下发。
 - `flushQuietCycles = 8`（`require(flushQuietCycles >= 1)`）：flush 排空后到拉 `flushAck` 之间要求连续无扰动的拍数。
-- `numSources = 1`（`require(numSources >= 1)`）：发起指令的来源个数，每个来源一份 `SRC_ALLOW` 越权掩码；派生 `sourceWidth = max(1, log2Ceil(numSources))`，即 `QueenIssue.source` 的位宽（单来源时保留 1 bit）。
 
 `frontendDepth`/`addressWidth` 仍是目标契约字段，当前 RTL 无对应参数（内存地址宽度直接用 `xlen`）。
 
@@ -939,7 +935,7 @@ elaboration 阶段至少检查：
 20. 验证 atomic 请求映射为平台原子事务，且 `memInflightDepth` 笔在途时响应仍按请求序消费。
 21. 验证两条指令队列的写与取指经 `QueenMemArbiter` 汇聚到顶层一个 `memAxi`：poll/atomic 严格优先、两条队列轮询；队列 ID 恒为 `queueAxiId`，响应靠发出序 FIFO 路由回原队列；`W` 跟随 `AW` 顺序。
 22. 验证队列提交边界：只有含 `RUN`/`QRD` 的项在 B 响应返回后推进已提交写指针；无边界项永不取指；边界项之后的项随它一并提交。
-23. 验证队列配置：`Q_CAP_* = 0` 时该端点指令照常 fire 但被丢弃并报 kind=5/code 2；基址未 64 字节对齐、容量越界或超过 `cmdRingDepth` 时报 kind=5/code 1 且该队列不准入；`Q_WR2` 指向 `0x70..0x73`/`0x80+s` 报 `wrErr`。
+23. 验证队列配置：`Q_CAP_* = 0` 时该端点 lane `ready` 恒 0；基址未 64 字节对齐、容量越界或超过 `cmdRingDepth` 时报 kind=5/code 1 且该队列不准入；`Q_WR2` 指向 `0x70..0x78` 报 `wrErr`。
 24. 验证队列 flush：指针清零、未发出的项丢弃、迟到响应按在途计数吞掉、已开头突发仍发完。
 25. 验证 QRD 在途表槽在队列未执行期间已占用：槽满时后续 QRD 被挡住，而不是入队。
 26. 验证 fault 后失败工作不发布 event/timeline 成功状态，`flushAck` 拉起前不残留旧 context 事件。
@@ -1317,25 +1313,24 @@ SCHED 端点的寄存器由 `QueenSchedCtrl` 就地实现，**不复用 `QueenDs
 | `0x40..0x5F` | `EVENT[0..31]` | RO | 0 | `events[addr-0x40]`；同一地址窗口另由顶层 APB4 从口 `eventApb` 开放写 1 置位（见第 7 章） |
 | `0x60..0x67` | `TIMELINE[0..7]` | RO | 0 | `timelines[addr-0x60]` |
 | `0x68` | `FAULT_VALID` | RO | 0 | 最新一条 fault 的有效标志 |
-| `0x69` | `FAULT_KIND` | RO | 0 | 3 bit：0=设备执行错误 / 1=写非法地址 / 2=timeline 回退 / 3=内存错误（code 0=总线错误、1=未对齐、2=POLL_EQ 超时）/ 4=QRD 读错误（code 恒 0）/ 5=指令队列（code 0=队列访存总线错误、1=队列配置非法、2=来源越权） |
-| `0x6A` | `FAULT_ENDPOINT` | RO | 0 | GEMM=0、DMA=1、VPU=2、SCHED=3；kind=5 时 0/1 指 GEMM/DMA 队列（code 2 时为被拒端点）、3 指配置类 |
+| `0x69` | `FAULT_KIND` | RO | 0 | 3 bit：0=设备执行错误 / 1=写非法地址 / 2=timeline 回退 / 3=内存错误（code 0=总线错误、1=未对齐、2=POLL_EQ 超时）/ 4=QRD 读错误（code 恒 0）/ 5=指令队列（code 0=队列访存总线错误、1=队列配置非法） |
+| `0x6A` | `FAULT_ENDPOINT` | RO | 0 | GEMM=0、DMA=1、VPU=2、SCHED=3；kind=5 时 0/1 指 GEMM/DMA 队列、3 指配置类 |
 | `0x6B` | `FAULT_CODE` | RO | 0 | `faultCodeWidth` 位错误码 |
 | `0x70` | `Q_BASE_GEMM` | RW | 0 | GEMM 指令队列基址（字节，32 位；低 6 位必须为 0） |
 | `0x71` | `Q_BASE_DMA` | RW | 0 | 同上 |
-| `0x72` | `Q_CAP_GEMM` | RW | 0 | GEMM 队列容量（项数，`0..cmdRingDepth`）；**0 = 禁用该队列**，该端点指令按来源越权丢弃并报 kind=5/code 2 |
+| `0x72` | `Q_CAP_GEMM` | RW | 0 | GEMM 队列容量（项数，`0..cmdRingDepth`）；**0 = 禁用该队列** |
 | `0x73` | `Q_CAP_DMA` | RW | 0 | 同上 |
 | `0x74` | `Q_WPTR_GEMM` | RO | 0 | 已提交写指针（项序号，调试用） |
 | `0x75` | `Q_WPTR_DMA` | RO | 0 | 同上 |
 | `0x76` | `Q_RPTR_GEMM` | RO | 0 | 读指针（调试用） |
 | `0x77` | `Q_RPTR_DMA` | RO | 0 | 同上 |
 | `0x78` | `Q_OSTATE` | RO | 0 | GEMM 队列的 `{empty, wrOutstanding}`（3 bit；bit0 选队列故 `0x78` 恒给 GEMM；调试用） |
-| `0x80 + s` | `SRC_ALLOW[s]` | RW | 3 | 来源越权掩码，s = 来源编号（`0..numSources-1`）；bit0 允许 GEMM、bit1 允许 DMA，SCHED 恒允许；写只取 `rs1[1:0]`。`s >= numSources` 的地址写报 `wrErr`、读报 `err=1` |
 | `0x6C..0x6F` | 保留 | — | 0 | 写报 `wrErr`，读报 `err=1/data=0`（`0x6C` 原为 `IDLE`，已删除） |
-| `0x79..0x7F`、`0x80+numSources..0x3FF` | 保留 | — | 0 | 写报 `wrErr`，读报 `err=1/data=0` |
+| `0x79..0x3FF` | 保留 | — | 0 | 写报 `wrErr`，读报 `err=1/data=0` |
 
 四个 fault 字段是四个独立寄存器，不打包成一个字，软件按需单读。
 
-**`0x70..0x73` 与 `0x80 + s` 只能由 `QWR1` 写**：`QWR2` 的 `regBase` 只有 6 位（覆盖 `0x00..0x3F`），够不到这两区；用 `QWR2` 指向它们按非法写地址报 `wrErr`。`0x74..0x78` 是只读观测寄存器，写一律报 `wrErr`。队列配置走 SCHED 通路，与 GEMM/DMA 队列指令之间**没有顺序保证**，软件必须在该队列发第一条指令之前完成配置；运行中改配置需自行保证该队列已空。
+**`0x70..0x73` 只能由 `QWR1` 写**：`QWR2` 的 `regBase` 只有 6 位（覆盖 `0x00..0x3F`），够不到该区；用 `QWR2` 指向该区按非法写地址报 `wrErr`。`0x74..0x78` 是只读观测寄存器，写一律报 `wrErr`。队列配置走 SCHED 通路，与 GEMM/DMA 队列指令之间**没有顺序保证**，软件必须在该队列发第一条指令之前完成配置；运行中改配置需自行保证该队列已空。
 
 `IDLE` 寄存器已删除：SCHED 不再提供可读的 idle 寄存器，`0x6C` 按保留地址处理（写报 `wrErr`、读报 `err=1/data=0`）。顶层 `idle` 端口仍与在途读表空、内存主接口空、flush 控制器空闲取与，只对硬件可见。
 

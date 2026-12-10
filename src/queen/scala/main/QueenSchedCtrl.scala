@@ -10,9 +10,8 @@ import chisel3.util._
   * 0x40..0x5F EVENT[0..31](RO) / 0x60..0x67 TIMELINE[0..7](RO) /
   * 0x68..0x6B FAULT_VALID/KIND/ENDPOINT/CODE(RO) /
   * 0x70..0x71 Q_BASE_GEMM/DMA(RW) / 0x72..0x73 Q_CAP_GEMM/DMA(RW) /
-  * 0x74..0x75 Q_WPTR(RO) / 0x76..0x77 Q_RPTR(RO) / 0x78 Q_OSTATE(RO) /
-  * 0x80+s SRC_ALLOW[s](RW)。
-  * 队列寄存器与 SRC_ALLOW 只能由 QWR1 访问：QWR2 的 regBase 只有 6 位，够不到 0x70 以上。
+  * 0x74..0x75 Q_WPTR(RO) / 0x76..0x77 Q_RPTR(RO) / 0x78 Q_OSTATE(RO)。
+  * 队列寄存器只能由 QWR1 访问：QWR2 的 regBase 只有 6 位，够不到 0x70 以上。
   * 其余地址写回 wrErr、读回 err。
   */
 class QueenSchedCtrl(val cfg: QueenConfig) extends Module {
@@ -38,8 +37,6 @@ class QueenSchedCtrl(val cfg: QueenConfig) extends Module {
         val qWptr = Input(Vec(2, UInt(log2Ceil(cfg.cmdRingDepth).W)))
         val qRptr = Input(Vec(2, UInt(log2Ceil(cfg.cmdRingDepth).W)))
         val qState = Input(Vec(2, UInt(3.W)))
-        // 每个来源的越权掩码：bit0 允许 GEMM、bit1 允许 DMA；SCHED 恒允许，复位全 1。
-        val srcAllow = Output(Vec(cfg.numSources, UInt(2.W)))
     })
 
     private val lanes = cfg.instructionLanes
@@ -99,13 +96,10 @@ class QueenSchedCtrl(val cfg: QueenConfig) extends Module {
     // QWR2 的 regBase 只有 6 位，够不到 0x70 以上的队列寄存器，所以队列配置只能由 QWR1 写。
     private def qwr1(addr: UInt): Bool =
         addr === 0x70.U || addr === 0x71.U || addr === 0x72.U || addr === 0x73.U
-    private def srcAddr(addr: UInt): Bool =
-        addr >= 0x80.U && addr < (0x80 + cfg.numSources).U
     private def wrLegal(addr: UInt, w1: Bool): Bool =
-        addr === 0.U || addr === 1.U || (w1 && (qwr1(addr) || srcAddr(addr)))
+        addr === 0.U || addr === 1.U || (w1 && qwr1(addr))
     private val qBaseReg = RegInit(VecInit(Seq.fill(2)(0.U(cfg.xlen.W))))
     private val qCapReg = RegInit(VecInit(Seq.fill(2)(0.U(log2Ceil(cfg.cmdRingDepth + 1).W))))
-    private val srcAllowReg = RegInit(VecInit(Seq.fill(cfg.numSources)(3.U(2.W))))
     private val clear = Wire(Vec(lanes, Bool()))
     private val recover = Wire(Vec(lanes, Bool()))
     for (j <- 0 until lanes) {
@@ -123,13 +117,9 @@ class QueenSchedCtrl(val cfg: QueenConfig) extends Module {
         when(wrSel(j) && isW1 && addr0 === 0x71.U) { qBaseReg(1) := b.rs1 }
         when(wrSel(j) && isW1 && addr0 === 0x72.U) { qCapReg(0) := b.rs1 }
         when(wrSel(j) && isW1 && addr0 === 0x73.U) { qCapReg(1) := b.rs1 }
-        for (s <- 0 until cfg.numSources) {
-            when(wrSel(j) && isW1 && addr0 === (0x80 + s).U) { srcAllowReg(s) := b.rs1(1, 0) }
-        }
     }
     io.qBase := qBaseReg
     io.qCap := qCapReg
-    io.srcAllow := srcAllowReg
     io.faultClear := clear.asUInt.orR
 
     private val sel = VecInit((0 until lanes).map(j => alone && j.U(cntW.W) === firstOtherIdx))
@@ -170,11 +160,6 @@ class QueenSchedCtrl(val cfg: QueenConfig) extends Module {
     private val isQWptr = rdAddr === 0x74.U || rdAddr === 0x75.U
     private val isQRptr = rdAddr === 0x76.U || rdAddr === 0x77.U
     private val isQOstate = rdAddr === 0x78.U
-    private val isSrcAllow = srcAddr(rdAddr)
-    private val srcField = WireDefault(0.U(32.W))
-    for (s <- 0 until cfg.numSources) {
-        when(rdAddr === (0x80 + s).U) { srcField := srcAllowReg(s) }
-    }
     // 0x70 起每对寄存器的低位选队列：0 = GEMM、1 = DMA。
     private val qSel = rdAddr(0)
     private val qField = Mux(isQBase, qBaseReg(qSel),
@@ -187,13 +172,13 @@ class QueenSchedCtrl(val cfg: QueenConfig) extends Module {
         Cat(0.U(32.W), io.faultEndpoint)(31, 0),
         Cat(0.U(32.W), io.faultCode)(31, 0)))(rdAddr(1, 0))
     private val rdLegal = isEvent || isTimeline || isFault ||
-        isQBase || isQCap || isQWptr || isQRptr || isQOstate || isSrcAllow
+        isQBase || isQCap || isQWptr || isQRptr || isQOstate
     io.resp.valid := exec && isQrd
     io.resp.bits.err := !rdLegal
     io.resp.bits.data := Mux(!rdLegal, 0.U(32.W),
         Mux(isEvent, io.events(rdAddr(4, 0)),
             Mux(isTimeline, io.timelines(rdAddr(2, 0)),
-                Mux(isFault, faultField, Mux(isSrcAllow, srcField, qField)))))
+                Mux(isFault, faultField, qField))))
 
     private val aloneDone = Mux(isQrd, io.resp.fire, exec)
     private val advance = inRange && (!alone || aloneDone)

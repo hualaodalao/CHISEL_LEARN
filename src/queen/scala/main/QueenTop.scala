@@ -72,7 +72,6 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     decoder.io.flushing := flush.io.flushing
     decoder.io.qBase := schedCtrl.io.qBase
     decoder.io.qCap := schedCtrl.io.qCap
-    decoder.io.srcAllow := schedCtrl.io.srcAllow
     schedCtrl.io.qWptr := decoder.io.qWptr
     schedCtrl.io.qRptr := decoder.io.qRptr
     schedCtrl.io.qState := decoder.io.qState
@@ -185,7 +184,7 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     // kind: 0=设备执行错误（code 透传设备私有码）1=配置写非法地址 2=timeline 赋值被抑制
     //       3=polling/atomic 内存错误（code 0=总线错误 1=地址未对齐 2=POLL_EQ 超时）
     //       4=QRD 读错误（设备只回一个 err 位，无更多码，code 恒 0）
-    //       5=指令队列（code 0=队列访存总线错误 1=基址/容量配置非法 2=来源越权）
+    //       5=指令队列（code 0=队列访存总线错误 1=基址/容量配置非法）
     // endpoint: 0=GEMM 1=DMA 2=VPU 3=SCHED
     private case class FaultSrc(cond: Bool, kind: Int, ep: UInt, code: UInt)
     // cfgErr 是电平：软件把配置改坏的那一刻报一次，改好之前持续为 1 会让 fault 无法被清除。
@@ -216,9 +215,7 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
         FaultSrc(decoder.io.qBusErr(0), 5, 0.U, 0.U(cfg.faultCodeWidth.W)),
         FaultSrc(decoder.io.qBusErr(1), 5, 1.U, 0.U(cfg.faultCodeWidth.W)),
         FaultSrc(qCfgErrRise(0), 5, 3.U, 1.U(cfg.faultCodeWidth.W)),
-        FaultSrc(qCfgErrRise(1), 5, 3.U, 1.U(cfg.faultCodeWidth.W)),
-        FaultSrc(decoder.io.srcFault(0), 5, 0.U, 2.U(cfg.faultCodeWidth.W)),
-        FaultSrc(decoder.io.srcFault(1), 5, 1.U, 2.U(cfg.faultCodeWidth.W)))
+        FaultSrc(qCfgErrRise(1), 5, 3.U, 1.U(cfg.faultCodeWidth.W)))
     private val sel = VecInit(srcs.map(_.cond))
     private val idx = PriorityEncoder(sel)
     private def field(get: FaultSrc => UInt): UInt =

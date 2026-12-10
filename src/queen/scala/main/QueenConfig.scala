@@ -7,8 +7,6 @@ case class QueenConfig(
     val xlen: Int = 32,
     val instructionLanes: Int = 4,
     val nativeLanes: Int = 0,
-    // 发起指令的来源个数；每个来源一份 SRC_ALLOW 越权掩码，1 表示系统里只有一个 Score。
-    val numSources: Int = 1,
     // GEMM/DMA 各一条内存命令队列，此深度是**每端点**的条目数上限；软件配的 Q_CAP_* 不得超过它。
     val cmdRingDepth: Int = 16,
     val trapCauseWidth: Int = 8,
@@ -27,7 +25,6 @@ case class QueenConfig(
 ) {
     require(xlen == 32, s"QueenConfig: 数据通路固定 32 位，xlen($xlen) 须为 32")
     require(instructionLanes >= 1)
-    require(numSources >= 1)
     require(qrdDepth >= 1)
     require(memInflightDepth >= 1)
     require(flushQuietCycles >= 1)
@@ -47,9 +44,6 @@ case class QueenConfig(
 
     /** 原生配置命令出口并行度；0 表示与上游指令 lane 数对齐。 */
     def nativeWidth: Int = if (nativeLanes == 0) instructionLanes else nativeLanes
-
-    /** 来源编号位宽；单来源时保留 1 位，免得端口宽度随配置消失。 */
-    def sourceWidth: Int = math.max(1, log2Ceil(numSources))
 
     /** 读与内部读-改-写用 ID 0，原子事务用「槽号+1」（1..memInflightDepth），队列流量用 queueAxiId。 */
     def memIdWidth: Int = log2Ceil(memInflightDepth + 2)

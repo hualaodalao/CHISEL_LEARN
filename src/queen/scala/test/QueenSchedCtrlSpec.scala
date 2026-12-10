@@ -78,7 +78,6 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
         var qWptr = Vector(BigInt(0), BigInt(0))
         var qRptr = Vector(BigInt(0), BigInt(0))
         var qState = Vector(BigInt(0), BigInt(0))
-        var srcAllowReg = Vector.fill(cfg.numSources)(BigInt(3))
         private val capMask = (BigInt(1) << log2Ceil(cfg.cmdRingDepth + 1)) - 1
 
         dut.io.in.valid.poke(false.B)
@@ -114,14 +113,11 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
             else if (addr == 0x74 || addr == 0x75) (qWptr(addr & 1), false)
             else if (addr == 0x76 || addr == 0x77) (qRptr(addr & 1), false)
             else if (addr == 0x78) (qState(0), false)
-            else if (addr >= 0x80 && addr < 0x80 + cfg.numSources)
-                (srcAllowReg(addr - 0x80), false)
             else (BigInt(0), true)
 
         // QWR2 的 regBase 只有 6 位，够不到 0x70 以上的队列寄存器，所以队列配置只能由 QWR1 写。
         private def wrLegal(addr: Int, w1: Boolean): Boolean =
-            addr == 0 || addr == 1 || (w1 && ((addr >= 0x70 && addr <= 0x73) ||
-                (addr >= 0x80 && addr < 0x80 + cfg.numSources)))
+            addr == 0 || addr == 1 || (w1 && addr >= 0x70 && addr <= 0x73)
 
         private var cycleNo = 0
 
@@ -191,9 +187,6 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
                     if (!c.isW2 && a0 == 0x71) qBaseReg = qBaseReg.updated(1, c.rs1)
                     if (!c.isW2 && a0 == 0x72) qCapReg = qCapReg.updated(0, c.rs1 & capMask)
                     if (!c.isW2 && a0 == 0x73) qCapReg = qCapReg.updated(1, c.rs1 & capMask)
-                    if (!c.isW2 && a0 >= 0x80 && a0 < 0x80 + cfg.numSources) {
-                        srcAllowReg = srcAllowReg.updated(a0 - 0x80, c.rs1 & 3)
-                    }
                 }
             }
             for (j <- 0 until lanes) {
@@ -372,7 +365,7 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
         val cfg = QueenConfig()
         simulate(new QueenSchedCtrl(cfg)) { dut =>
             val d = new Driver(dut, cfg)
-            Vector(0x00, 0x02, 0x03, 0x3f, 0x6c, 0x6d, 0x81, 0x3ff).foreach { a =>
+            Vector(0x00, 0x02, 0x03, 0x3f, 0x6c, 0x6d, 0x80, 0x3ff).foreach { a =>
                 d.cycle(Some(d.offer(0 -> qrd(a))))
                 d.drain()
             }
@@ -457,31 +450,6 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
         }
     }
 
-    it should "program and read back SRC_ALLOW through QWR1 only" in {
-        val cfg = QueenConfig(numSources = 2)
-        simulate(new QueenSchedCtrl(cfg)) { dut =>
-            val d = new Driver(dut, cfg)
-            // 复位全 1：两个来源都允许 GEMM 与 DMA。
-            Vector(0x80, 0x81).foreach { a =>
-                d.cycle(Some(d.offer(0 -> qrd(a))))
-                d.drain()
-            }
-            d.resps shouldBe Vector((BigInt(3), false), (BigInt(3), false))
-            d.cycle(Some(d.offer(0 -> qwr1(0x80, 0x1), 1 -> qwr1(0x81, 0x2),
-                2 -> qwr1(0x82, 0x3))))
-            d.cycle()
-            d.wrErrs shouldBe Vector(Vector(2))
-            d.srcAllowReg shouldBe Vector(BigInt(1), BigInt(2))
-            d.drain()
-            d.resps = Vector.empty
-            Vector(0x80, 0x81, 0x82).foreach { a =>
-                d.cycle(Some(d.offer(0 -> qrd(a))))
-                d.drain()
-            }
-            d.resps shouldBe Vector((BigInt(1), false), (BigInt(2), false), (BigInt(0), true))
-        }
-    }
-
     it should "report the queue pointers and state the decoder drives" in {
         val cfg = QueenConfig()
         simulate(new QueenSchedCtrl(cfg)) { dut =>
@@ -515,11 +483,11 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
                             case 1 => signalTimeline(rng.nextInt(8), rng.nextInt(1 << 20),
                                 rng.nextBoolean())
                             case 2 => traceTag(rng.nextInt(1 << 20))
-                            case 3 => qwr1(Vector(0, 1, 2, 3, 0x70, 0x71, 0x72, 0x73, 0x80)(
-                                rng.nextInt(9)), rng.nextInt(1 << 20))
+                            case 3 => qwr1(Vector(0, 1, 2, 3, 0x70, 0x71, 0x72, 0x73)(
+                                rng.nextInt(8)), rng.nextInt(1 << 20))
                             case 4 => qwr2(rng.nextInt(3), rng.nextInt(1 << 20), rng.nextInt(1 << 20))
-                            case _ => qrd(Vector(0x00, 0x40, 0x5f, 0x60, 0x68, 0x6c, 0x7f, 0x80)(
-                                rng.nextInt(8)), rng.nextInt(32))
+                            case _ => qrd(Vector(0x00, 0x40, 0x5f, 0x60, 0x68, 0x6c, 0x7f)(
+                                rng.nextInt(7)), rng.nextInt(32))
                         })
                     }
                     if (p.exists(_.nonEmpty)) {
