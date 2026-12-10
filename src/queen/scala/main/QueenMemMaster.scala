@@ -27,6 +27,8 @@ class QueenMemMaster(val cfg: QueenConfig) extends Module {
         val err = Output(Bool())
         val drop = Input(Bool())
         val used = Output(UInt(log2Ceil(cfg.memInflightDepth + 1).W))
+        // 队头按请求序退休的那一拍；rdData/err 只在退休时给出，调用方靠它给在途请求归属端点。
+        val retire = Output(Bool())
         val idle = Output(Bool())
     })
 
@@ -251,6 +253,7 @@ class QueenMemMaster(val cfg: QueenConfig) extends Module {
     io.rdData.valid := headDone && headEntry.op === QueenMemOp.READ && !io.drop
     io.rdData.bits := headEntry.data
     io.err := headDone && headEntry.err && !io.drop
+    io.retire := headDone
     when(headDone) { head := nextPtr(head) }
 
     count := count + accept.asUInt - headDone.asUInt

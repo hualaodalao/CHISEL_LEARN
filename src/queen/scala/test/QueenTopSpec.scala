@@ -20,7 +20,8 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
     private val Read = 2
     private val Run = 3
 
-    private case class Cmd(inst: BigInt, rs1: BigInt = 0, rs2: BigInt = 0, pc: BigInt = 0) {
+    private case class Cmd(inst: BigInt, rs1: BigInt = 0, rs2: BigInt = 0, pc: BigInt = 0,
+                           source: Int = 0) {
         def endpoint: Int = ((inst >> 30) & 3).toInt
         def funct3: Int = ((inst >> 12) & 7).toInt
         def isRun: Boolean = funct3 == 3 && ((inst >> 26) & 15).toInt == 9
@@ -61,6 +62,14 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
     private def waitEvent(ep: Int, group: Int, mask: BigInt, pc: BigInt = 0) =
         Cmd((BigInt(ep) << 30) | (BigInt(1) << 26) | (BigInt(1) << 15) |
             (BigInt(group) << 7) | (BigInt(3) << 12) | 0x0b, mask, 0, pc)
+
+    private def pollEq(ep: Int, addr: BigInt, exp: BigInt = 0, pc: BigInt = 0) =
+        Cmd((BigInt(ep) << 30) | (BigInt(6) << 26) | (BigInt(1) << 15) |
+            (BigInt(3) << 12) | 0x0b, addr, exp, pc)
+
+    private def atomicRmw(ep: Int, op: Int, addr: BigInt, operand: BigInt, pc: BigInt = 0) =
+        Cmd((BigInt(ep) << 30) | (BigInt(8) << 26) | (BigInt(op) << 7) | (BigInt(1) << 15) |
+            (BigInt(3) << 12) | 0x0b, addr, operand, pc)
 
     private case class Native(op: Int, reg0: Int, reg1: Int, data0: BigInt, data1: BigInt, swTag: BigInt)
 
@@ -164,7 +173,10 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
         private val mem = mutable.Map.empty[BigInt, BigInt]
         private val slave = new AxiSlave(dut.io.memAxi, cfg, mem)
 
-        dut.io.inst.foreach { p => p.valid.poke(false.B); p.bits.inst.poke(0.U); p.bits.pc.poke(0.U) }
+        dut.io.inst.foreach { p =>
+            p.valid.poke(false.B); p.bits.inst.poke(0.U); p.bits.pc.poke(0.U)
+            p.bits.source.poke(0.U)
+        }
         dut.io.regRead.foreach { p => p.valid.poke(false.B); p.bits.poke(0.U) }
         dut.io.gemm.ready.poke(false.B)
         dut.io.dma.ready.poke(false.B)
@@ -186,6 +198,13 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
             r.valid.poke(false.B); r.bits.data.poke(0.U); r.bits.err.poke(false.B)
         }
         dut.io.asyncRd.ready.poke(true.B)
+        dut.io.eventApb.PADDR.poke(0.U)
+        dut.io.eventApb.PSEL.poke(0.U)
+        dut.io.eventApb.PENABLE.poke(false.B)
+        dut.io.eventApb.PWRITE.poke(false.B)
+        dut.io.eventApb.PSTRB.poke(0xf.U)
+        dut.io.eventApb.PPROT.poke(0.U)
+        dut.io.eventApb.PWDATA.poke(0.U)
         slave.init()
         dut.reset.poke(true.B)
         dut.clock.step(2)
@@ -222,6 +241,7 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
                     dut.io.inst(i).valid.poke(c.nonEmpty.B)
                     dut.io.inst(i).bits.inst.poke(c.map(_.inst).getOrElse(BigInt(0)).U)
                     dut.io.inst(i).bits.pc.poke(c.map(_.pc).getOrElse(BigInt(0)).U)
+                    dut.io.inst(i).bits.source.poke(c.map(_.source).getOrElse(0).U)
                 }
                 accepted = Vector.tabulate(lanes) { i =>
                     packet(i).nonEmpty && dut.io.inst(i).ready.peek().litToBoolean
@@ -340,6 +360,26 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
 
         def events: Vector[BigInt] = dut.io.events.map(_.peek().litValue).toVector
         def timelines: Vector[BigInt] = dut.io.timelines.map(_.peek().litValue).toVector
+
+        /** 预置系统内存，供 POLL_EQ/ATOMIC_RMW 经内存主接口读到。 */
+        def writeMem(addr: BigInt, data: BigInt): Unit = mem(addr) = data
+
+        /** 事件区 APB4 从口的一笔访问：setup 相位一拍 + access 相位一拍，返回 access 相位的 PSLVERR。 */
+        def apbTransfer(addr: Int, write: Boolean, data: BigInt = 0, strb: Int = 0xf): Boolean = {
+            dut.io.eventApb.PADDR.poke(addr.U)
+            dut.io.eventApb.PWRITE.poke(write.B)
+            dut.io.eventApb.PWDATA.poke(data.U)
+            dut.io.eventApb.PSTRB.poke(strb.U)
+            dut.io.eventApb.PSEL.poke(1.U)
+            dut.io.eventApb.PENABLE.poke(false.B)
+            step()
+            dut.io.eventApb.PENABLE.poke(true.B)
+            val err = dut.io.eventApb.PSLVERR.get.peek().litToBoolean
+            step()
+            dut.io.eventApb.PSEL.poke(0.U)
+            dut.io.eventApb.PENABLE.poke(false.B)
+            err
+        }
     }
 
     behavior of "QueenTop"
@@ -705,6 +745,31 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
         }
     }
 
+    it should "release a GEMM WAIT_EVENT from an event-window APB write" in {
+        val cfg = QueenConfig()
+        simulate(new QueenTop(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            val w = qwr1(Gemm, 3, 0x77, pc = 0xc0)
+            val r = run(Gemm, 0, pc = 0xc2)
+            d.offer(0 -> waitEvent(Gemm, 5, 0x88, pc = 0xc4), 1 -> w, 2 -> r)
+            d.settle()
+            d.gemmBeats shouldBe empty
+            // 事件区以外与读访问一律 PSLVERR，且不置任何位。
+            d.apbTransfer(0x60, write = true, data = 0x88) shouldBe true
+            d.apbTransfer(0x45, write = false) shouldBe true
+            d.settle()
+            d.events(5) shouldBe BigInt(0)
+            d.gemmBeats shouldBe empty
+            // 写 1 置位：PSTRB 只覆盖低字节时高位不生效。
+            d.apbTransfer(0x45, write = true, data = 0x88, strb = 0x1) shouldBe false
+            d.settle()
+            d.events(5) shouldBe BigInt(0x88)
+            d.gemmBeats shouldBe Vector(Vector(expected(w)), Vector(expected(r)))
+            d.traps shouldBe empty
+            dut.io.idle.expect(true.B)
+        }
+    }
+
     it should "write back cross-endpoint QRDs in program order when responses arrive out of order" in {
         val cfg = QueenConfig()
         simulate(new QueenTop(cfg)) { dut =>
@@ -729,7 +794,7 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
         val cfg = QueenConfig()
         simulate(new QueenTop(cfg)) { dut =>
             val d = new Driver(dut, cfg)
-            d.offer(0 -> qrd(Sched, 0x6c, 0, pc = 0x110))
+            d.offer(0 -> qrd(Sched, 0x40, 0, pc = 0x110))
             d.settle()
             d.asyncWrites shouldBe empty
             d.traps shouldBe empty
@@ -826,6 +891,134 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
             d.offer(0 -> qrd(Sched, 0x6b, 2, pc = 0x154))
             d.settle()
             d.asyncWrites shouldBe Vector((1, BigInt(1)), (2, BigInt(0x77)))
+        }
+    }
+
+    it should "keep the DMA queue running while a GEMM POLL_EQ is still waiting" in {
+        val cfg = QueenConfig()
+        simulate(new QueenTop(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            d.writeMem(0x8000, 0)
+            val w = qwr1(Gemm, 0, 0x11, pc = 0x1fc)
+            d.offer(0 -> w, 1 -> pollEq(Gemm, 0x8000, 0x5a5a, pc = 0x200),
+                2 -> run(Gemm, 0, pc = 0x204))
+            d.offer(0 -> qwr1(Dma, 0, 0x77, pc = 0x210), 1 -> run(Dma, 0, pc = 0x214))
+            d.settle()
+            // 写已经派发出去，POLL_EQ 卡住的是它后面的队头。
+            d.gemmBeats shouldBe Vector(Vector(expected(w)))
+            d.dmaBeats shouldBe Vector(Vector(expected(qwr1(Dma, 0, 0x77))),
+                Vector(expected(run(Dma, 0))))
+            d.traps shouldBe empty
+            d.writeMem(0x8000, 0x5a5a)
+            d.settle()
+            d.gemmBeats shouldBe Vector(Vector(expected(w)), Vector(expected(run(Gemm, 0))))
+        }
+    }
+
+    it should "not let a pending GEMM POLL_EQ block a SCHED fault-clear write" in {
+        val cfg = QueenConfig()
+        simulate(new QueenTop(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            dut.io.dmaWrErr(1).poke(true.B)
+            d.step()
+            dut.io.dmaWrErr(1).poke(false.B)
+            dut.io.faultValid.expect(true.B)
+            d.writeMem(0x8000, 0)
+            val w = qwr1(Gemm, 0, 0x11, pc = 0x21c)
+            d.offer(0 -> w, 1 -> pollEq(Gemm, 0x8000, 0x5a5a, pc = 0x220),
+                2 -> run(Gemm, 0, pc = 0x224))
+            d.settle()
+            d.gemmBeats shouldBe Vector(Vector(expected(w)))
+            dut.io.faultValid.expect(true.B)
+            d.offer(0 -> qwr1(Sched, 0x00, 0, pc = 0x230))
+            d.settle()
+            dut.io.faultValid.expect(false.B)
+            d.gemmBeats shouldBe Vector(Vector(expected(w)))
+        }
+    }
+
+    it should "report an unaligned polling address against the endpoint that issued it" in {
+        val cfg = QueenConfig()
+        simulate(new QueenTop(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            val w = qwr1(Dma, 0, 0x22, pc = 0x23c)
+            d.offer(0 -> w, 1 -> pollEq(Dma, 0x8002, 0x5a5a, pc = 0x240),
+                2 -> run(Dma, 0, pc = 0x244))
+            d.settle()
+            dut.io.faultValid.expect(true.B)
+            dut.io.faultKind.expect(3.U)
+            dut.io.faultEndpoint.expect(Dma.U)
+            dut.io.faultCode.expect(1.U)
+            d.dmaBeats shouldBe Vector(Vector(expected(w)), Vector(expected(run(Dma, 0))))
+        }
+    }
+
+    it should "answer the per-queue POLL_INTERVAL window read without reaching the device" in {
+        val cfg = QueenConfig()
+        simulate(new QueenTop(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            d.offer(0 -> qwr1(Gemm, 0x300, 3, pc = 0x250), 1 -> qwr1(Gemm, 0, 0x33, pc = 0x254),
+                2 -> run(Gemm, 0, pc = 0x258))
+            d.settle()
+            d.offer(0 -> qrd(Gemm, 0x300, 6, pc = 0x260), 1 -> qwr1(Gemm, 0, 0x44, pc = 0x264),
+                2 -> run(Gemm, 0, pc = 0x268))
+            d.settle()
+            d.asyncWrites shouldBe Vector((6, BigInt(3)))
+            dut.io.faultValid.expect(false.B)
+            d.traps shouldBe empty
+        }
+    }
+
+    it should "drop a source-violating lane and latch a kind-5 code-2 fault" in {
+        val cfg = QueenConfig()
+        simulate(new QueenTop(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            // SRC_ALLOW[0] 只留 bit0：来源 0 不许再发 DMA。
+            d.offer(0 -> qwr1(Sched, 0x80, 1, pc = 0x300))
+            d.settle()
+            d.offer(0 -> qwr1(Dma, 0, 0x77, pc = 0x304))
+            d.settle()
+            d.dmaBeats shouldBe empty
+            d.gemmBeats shouldBe empty
+            d.traps shouldBe empty
+            dut.io.faultValid.expect(true.B)
+            dut.io.faultKind.expect(5.U)
+            dut.io.faultEndpoint.expect(Dma.U)
+            dut.io.faultCode.expect(2.U)
+            dut.io.idle.expect(true.B)
+        }
+    }
+
+    it should "answer a source-violating QRD with the sentinel writeback" in {
+        val cfg = QueenConfig()
+        simulate(new QueenTop(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            d.offer(0 -> qwr1(Sched, 0x80, 1, pc = 0x310))
+            d.settle()
+            d.offer(0 -> qrd(Dma, 0x10, 4, pc = 0x314))
+            d.settle()
+            d.dmaBeats shouldBe empty
+            d.traps shouldBe empty
+            d.asyncWrites shouldBe Vector((4, BigInt("deadbeef", 16)))
+            dut.io.faultKind.expect(5.U)
+            dut.io.faultEndpoint.expect(Dma.U)
+            dut.io.faultCode.expect(2.U)
+        }
+    }
+
+    it should "treat a zero-capacity queue as a source violation" in {
+        val cfg = QueenConfig()
+        simulate(new QueenTop(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            d.configureQueues(cap = 0)
+            d.offer(0 -> qwr1(Gemm, 0, 0x11, pc = 0x320))
+            d.settle()
+            d.gemmBeats shouldBe empty
+            d.traps shouldBe empty
+            dut.io.faultValid.expect(true.B)
+            dut.io.faultKind.expect(5.U)
+            dut.io.faultEndpoint.expect(Gemm.U)
+            dut.io.faultCode.expect(2.U)
         }
     }
 }

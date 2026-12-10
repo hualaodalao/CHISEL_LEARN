@@ -17,7 +17,6 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
         def funct3: Int = ((inst >> 12) & 7).toInt
         def cmd: Int = ((inst >> 26) & 15).toInt
         def aux: Int = ((inst >> 7) & 31).toInt
-        def memOp: Int = ((inst >> 7) & 3).toInt
         def rs1Idx: Int = ((inst >> 15) & 31).toInt
         def set: Boolean = ((inst >> 25) & 1) == 1
         def addr: Int = ((inst >> 20) & 1023).toInt
@@ -37,15 +36,6 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
     private def traceTag(value: BigInt, pc: BigInt = 0) =
         Cmd((BigInt(Sched) << 30) | (BigInt(5) << 26) | (BigInt(1) << 15) |
             (BigInt(3) << 12) | 0x0b, value, 0, pc)
-
-    private def pollEq(addr: BigInt, exp: BigInt = 0, pc: BigInt = 0) =
-        Cmd((BigInt(Sched) << 30) | (BigInt(6) << 26) | (BigInt(1) << 15) |
-            (BigInt(2) << 20) | (BigInt(3) << 12) | 0x0b, addr, exp, pc)
-
-    private def atomicRmw(op: Int, addr: BigInt, operand: BigInt, pc: BigInt = 0) =
-        Cmd((BigInt(Sched) << 30) | (BigInt(8) << 26) | (BigInt(op) << 7) |
-            (BigInt(1) << 15) | (BigInt(2) << 20) | (BigInt(3) << 12) | 0x0b,
-            addr, operand, pc)
 
     private def flushCmd(pc: BigInt = 0) =
         Cmd((BigInt(Sched) << 30) | (BigInt(10) << 26) | (BigInt(3) << 12) | 0x0b, 0, 0, pc)
@@ -82,28 +72,14 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
         var faultKind = 0
         var faultEndpoint = 0
         var faultCode = 0
-        var idleIn = true
-        var memReqReady = true
-        var rdDataNext = Option.empty[BigInt]
-        var memInflight = Vector.empty[Boolean]
-        var memReqs = Vector.empty[(Int, BigInt, BigInt)]
-        var addrErrs = 0
         var flushTrigs = 0
-        var pollInterval = BigInt(8)
-        var pollTimeoutReg = BigInt(0)
-        var timeouts = 0
         var qBaseReg = Vector(BigInt(0), BigInt(0))
         var qCapReg = Vector(BigInt(0), BigInt(0))
         var qWptr = Vector(BigInt(0), BigInt(0))
         var qRptr = Vector(BigInt(0), BigInt(0))
         var qState = Vector(BigInt(0), BigInt(0))
+        var srcAllowReg = Vector.fill(cfg.numSources)(BigInt(3))
         private val capMask = (BigInt(1) << log2Ceil(cfg.cmdRingDepth + 1)) - 1
-        private var timeoutCnt = BigInt(0)
-        private var pollBusy = false
-        private var pollWait = false
-        private var pollTimer = BigInt(0)
-        private var pollAddr = BigInt(0)
-        private var pollExp = BigInt(0)
 
         dut.io.in.valid.poke(false.B)
         dut.io.in.bits.foreach { l =>
@@ -111,11 +87,6 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
             l.bits.rs1.poke(0.U); l.bits.rs2.poke(0.U)
         }
         dut.io.resp.ready.poke(true.B)
-        dut.io.idleIn.poke(true.B)
-        dut.io.memReq.ready.poke(true.B)
-        dut.io.memUsed.poke(0.U)
-        dut.io.rdData.valid.poke(false.B)
-        dut.io.rdData.bits.poke(0.U)
         dut.io.events.foreach(_.poke(0.U))
         dut.io.timelines.foreach(_.poke(0.U))
         dut.io.faultValid.poke(false.B)
@@ -138,20 +109,19 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
             else if (addr == 0x69) (BigInt(faultKind), false)
             else if (addr == 0x6a) (BigInt(faultEndpoint), false)
             else if (addr == 0x6b) (BigInt(faultCode), false)
-            else if (addr == 0x6c) (BigInt(if (idleIn && !active) 1 else 0), false)
-            else if (addr == 0x02) (pollInterval, false)
-            else if (addr == 0x03) (pollTimeoutReg, false)
             else if (addr == 0x70 || addr == 0x71) (qBaseReg(addr & 1), false)
             else if (addr == 0x72 || addr == 0x73) (qCapReg(addr & 1), false)
             else if (addr == 0x74 || addr == 0x75) (qWptr(addr & 1), false)
             else if (addr == 0x76 || addr == 0x77) (qRptr(addr & 1), false)
             else if (addr == 0x78) (qState(0), false)
+            else if (addr >= 0x80 && addr < 0x80 + cfg.numSources)
+                (srcAllowReg(addr - 0x80), false)
             else (BigInt(0), true)
 
         // QWR2 的 regBase 只有 6 位，够不到 0x70 以上的队列寄存器，所以队列配置只能由 QWR1 写。
-        private def wrLegal(addr: Int, data: BigInt, w1: Boolean): Boolean =
-            addr == 0 || addr == 1 || addr == 3 || (addr == 2 && data != 0) ||
-                (w1 && addr >= 0x70 && addr <= 0x73)
+        private def wrLegal(addr: Int, w1: Boolean): Boolean =
+            addr == 0 || addr == 1 || (w1 && ((addr >= 0x70 && addr <= 0x73) ||
+                (addr >= 0x80 && addr < 0x80 + cfg.numSources)))
 
         private var cycleNo = 0
 
@@ -167,17 +137,12 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
                 l.bits.rs2.poke(c.map(_.rs2).getOrElse(BigInt(0)).U)
             }
             dut.io.resp.ready.poke(respReady.B)
-            dut.io.idleIn.poke(idleIn.B)
             for (g <- 0 until cfg.eventGroupCount) dut.io.events(g).poke(events(g).U)
             for (t <- 0 until cfg.timelineCount) dut.io.timelines(t).poke(timelines(t).U)
             dut.io.faultValid.poke(faultValid.B)
             dut.io.faultKind.poke(faultKind.U)
             dut.io.faultEndpoint.poke(faultEndpoint.U)
             dut.io.faultCode.poke(faultCode.U)
-            dut.io.memReq.ready.poke(memReqReady.B)
-            dut.io.memUsed.poke(memInflight.size.U)
-            dut.io.rdData.valid.poke(rdDataNext.nonEmpty.B)
-            dut.io.rdData.bits.poke(rdDataNext.getOrElse(BigInt(0)).U)
             for (q <- 0 until 2) {
                 dut.io.qWptr(q).poke(qWptr(q).U)
                 dut.io.qRptr(q).poke(qRptr(q).U)
@@ -196,7 +161,6 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
             }
             val candOther = cand.map(c => c.nonEmpty && !c.get.isWr)
             val hasOther = candOther.exists(identity)
-            val hasValid = cand.exists(_.nonEmpty)
             val firstValidIdx = cand.indexWhere(_.nonEmpty)
             val firstOtherIdx = candOther.indexWhere(identity)
             val alone = hasOther && firstValidIdx == firstOtherIdx
@@ -205,14 +169,12 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
             val beatLen = if (alone) firstOtherIdx + 1 else fwdLen
             val wrSel = Vector.tabulate(lanes)(j => !alone && cand(j).nonEmpty && j < fwdLen)
 
-            val interval0 = pollInterval
-            val tReg0 = pollTimeoutReg
             val expErr = Vector.tabulate(lanes) { j =>
                 if (!wrSel(j)) false else {
                     val c = cand(j).get
                     val a0 = if (c.isW2) c.regBase else c.addr
                     val a1 = c.regBase + 1
-                    !wrLegal(a0, c.rs1, !c.isW2) || (c.isW2 && !wrLegal(a1, c.rs2, false))
+                    !wrLegal(a0, !c.isW2) || (c.isW2 && !wrLegal(a1, false))
                 }
             }
             def hits(c: Cmd, target: Int): Boolean = {
@@ -225,14 +187,13 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
                 if (wrSel(j)) {
                     val c = cand(j).get
                     val a0 = if (c.isW2) c.regBase else c.addr
-                    if (a0 == 2 && c.rs1 != 0) pollInterval = c.rs1
-                    if (c.isW2 && c.regBase + 1 == 2 && c.rs2 != 0) pollInterval = c.rs2
-                    if (a0 == 3) pollTimeoutReg = c.rs1
-                    if (c.isW2 && c.regBase + 1 == 3) pollTimeoutReg = c.rs2
                     if (!c.isW2 && a0 == 0x70) qBaseReg = qBaseReg.updated(0, c.rs1)
                     if (!c.isW2 && a0 == 0x71) qBaseReg = qBaseReg.updated(1, c.rs1)
                     if (!c.isW2 && a0 == 0x72) qCapReg = qCapReg.updated(0, c.rs1 & capMask)
                     if (!c.isW2 && a0 == 0x73) qCapReg = qCapReg.updated(1, c.rs1 & capMask)
+                    if (!c.isW2 && a0 >= 0x80 && a0 < 0x80 + cfg.numSources) {
+                        srcAllowReg = srcAllowReg.updated(a0 - 0x80, c.rs1 & 3)
+                    }
                 }
             }
             for (j <- 0 until lanes) {
@@ -249,7 +210,7 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
             val head = if (alone) Some(cand(firstOtherIdx).get) else None
             val isQrd = head.exists(_.funct3 == 2)
             val supported = head.exists(c =>
-                c.funct3 == 2 || (c.funct3 == 3 && Set(3, 4, 5, 6, 8, 10).contains(c.cmd)))
+                c.funct3 == 2 || (c.funct3 == 3 && Set(3, 4, 5, 10).contains(c.cmd)))
             val exec = alone && supported
             val respFire = exec && isQrd && respReady
 
@@ -279,71 +240,14 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
                     if (respFire) resps = resps :+ ((data, err))
                 }
             }
-            val isPoll = head.exists(c => c.funct3 == 3 && c.cmd == 6)
-            val isAtomic = head.exists(c => c.funct3 == 3 && c.cmd == 8)
             val isFlush = head.exists(c => c.funct3 == 3 && c.cmd == 10)
-            val pBusy0 = pollBusy
-            val pWait0 = pollWait
-            val pTimer0 = pollTimer
-            val tCnt0 = timeoutCnt
-            val timeoutEn = tReg0 != 0
-            val pollTimeout = pBusy0 && timeoutEn && tCnt0 == 0
-            val pollStart = exec && isPoll && !pBusy0
-            val pollMisalign = pollStart && head.get.rs1 % 4 != 0
-            val pollIssue = pBusy0 && !pWait0 && pTimer0 == 0 && !pollTimeout
-            val pollMatch = pBusy0 && pWait0 && rdDataNext.contains(pollExp) && !pollTimeout
-            val pollMiss = pBusy0 && pWait0 && rdDataNext.exists(_ != pollExp) && !pollTimeout
-            val pollAbort = pollTimeout && (!pWait0 || rdDataNext.nonEmpty)
-            val atomicStart = exec && isAtomic && !pBusy0
-            val atomicMisalign = atomicStart && head.get.rs1 % 4 != 0
-            val memRoom = memInflight.size < cfg.memInflightDepth
-            val expMemValid = (pollIssue || (atomicStart && !atomicMisalign)) && memRoom
-            val memFire = expMemValid && memReqReady
-            val expOp = if (pollIssue) 0 else Vector(1, 2, 3, 4)(head.map(_.memOp).getOrElse(0))
-            val expAddr = if (pollIssue) pollAddr else head.map(_.rs1).getOrElse(BigInt(0))
-            val expOperand = if (pollIssue) BigInt(0) else head.map(_.rs2).getOrElse(BigInt(0))
-
-            dut.io.memReq.valid.expect(expMemValid.B)
-            if (expMemValid) {
-                val act = (dut.io.memReq.bits.op.peek().litValue.toInt,
-                    dut.io.memReq.bits.address.peek().litValue,
-                    dut.io.memReq.bits.operand.peek().litValue)
-                withClue(s"cycle=$cycleNo memReq ") { act shouldBe ((expOp, expAddr, expOperand)) }
-            }
-            val expAddrErr = pollMisalign || atomicMisalign
-            dut.io.addrErr.expect(expAddrErr.B)
-            if (expAddrErr) addrErrs += 1
-            dut.io.timeout.expect(pollAbort.B)
-            if (pollAbort) timeouts += 1
             val expFlush = expRecover || (exec && isFlush)
             dut.io.flushTrig.expect(expFlush.B)
             if (expFlush) flushTrigs += 1
 
-            val aloneDone =
-                if (isPoll) pollMatch || pollMisalign || pollAbort
-                else if (isAtomic) atomicMisalign || memFire
-                else if (isQrd) respFire
-                else exec
-            val advance = inRange && (if (alone) aloneDone else !pBusy0)
+            val aloneDone = if (isQrd) respFire else exec
+            val advance = inRange && (!alone || aloneDone)
             if (advance && alone) consumed = consumed :+ head.get
-
-            if (pollStart && !pollMisalign) {
-                pollBusy = true; pollWait = false; pollTimer = BigInt(0)
-                pollAddr = head.get.rs1; pollExp = head.get.rs2
-                timeoutCnt = tReg0
-            }
-            if (pollIssue && memFire) pollWait = true
-            if (pollMatch) { pollBusy = false; pollWait = false }
-            if (pollMiss) { pollWait = false; pollTimer = interval0 }
-            if (pollAbort) { pollBusy = false; pollWait = false }
-            if (pBusy0 && !pWait0 && pTimer0 != 0) pollTimer = pTimer0 - 1
-            if (pBusy0 && timeoutEn && tCnt0 != 0) timeoutCnt = tCnt0 - 1
-            if (memFire) {
-                memInflight = memInflight :+ pollIssue
-                memReqs = memReqs :+ ((expOp, expAddr, expOperand))
-            }
-            if (rdDataNext.nonEmpty) memInflight = memInflight.drop(1)
-            rdDataNext = None
 
             if (advance) base += beatLen
             if (done && !inFire) active = false
@@ -437,14 +341,8 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
             d.wrErrs shouldBe Vector(Vector(2))
             d.clears shouldBe 1
             d.flushTrigs shouldBe 1
-            // QWR2 可以一拍同时写 POLL_INTERVAL 与 POLL_TIMEOUT，两个地址都合法。
+            // POLL_INTERVAL/POLL_TIMEOUT 已随执行点迁到端点队列，0x02/0x03 现在是保留地址。
             d.cycle(Some(d.offer(0 -> qwr2(2, 4, 9))))
-            d.cycle()
-            d.wrErrs shouldBe Vector(Vector(2))
-            d.pollInterval shouldBe BigInt(4)
-            d.pollTimeoutReg shouldBe BigInt(9)
-            // 第二个地址落在保留区时整条 lane 报错。
-            d.cycle(Some(d.offer(0 -> qwr2(3, 0, 0))))
             d.cycle()
             d.wrErrs shouldBe Vector(Vector(2), Vector(0))
             d.clears shouldBe 1
@@ -452,7 +350,7 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
         }
     }
 
-    it should "read events, timelines, fault fields and idle through QRD" in {
+    it should "read events, timelines and fault fields through QRD" in {
         val cfg = QueenConfig()
         simulate(new QueenSchedCtrl(cfg)) { dut =>
             val d = new Driver(dut, cfg)
@@ -462,12 +360,11 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
             d.faultKind = 2
             d.faultEndpoint = 3
             d.faultCode = 5
-            val addrs = Vector(0x40, 0x5f, 0x60, 0x67, 0x68, 0x69, 0x6a, 0x6b, 0x6c)
+            val addrs = Vector(0x40, 0x5f, 0x60, 0x67, 0x68, 0x69, 0x6a, 0x6b)
             addrs.foreach { a => d.cycle(Some(d.offer(0 -> qrd(a)))); d.drain() }
             d.resps shouldBe Vector(
                 (BigInt(1), false), (BigInt(94), false), (BigInt(2), false), (BigInt(51), false),
-                (BigInt(1), false), (BigInt(2), false), (BigInt(3), false), (BigInt(5), false),
-                (BigInt(0), false))
+                (BigInt(1), false), (BigInt(2), false), (BigInt(3), false), (BigInt(5), false))
         }
     }
 
@@ -475,11 +372,11 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
         val cfg = QueenConfig()
         simulate(new QueenSchedCtrl(cfg)) { dut =>
             val d = new Driver(dut, cfg)
-            Vector(0x00, 0x3f, 0x6d, 0x80, 0x3ff).foreach { a =>
+            Vector(0x00, 0x02, 0x03, 0x3f, 0x6c, 0x6d, 0x81, 0x3ff).foreach { a =>
                 d.cycle(Some(d.offer(0 -> qrd(a))))
                 d.drain()
             }
-            d.resps shouldBe Vector.fill(5)((BigInt(0), true))
+            d.resps shouldBe Vector.fill(8)((BigInt(0), true))
         }
     }
 
@@ -509,188 +406,6 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
             d.resps shouldBe empty
             d.drain()
             d.resps.size shouldBe 1
-        }
-    }
-
-    it should "block the dispatch point on POLL_EQ until the read value matches" in {
-        val cfg = QueenConfig()
-        simulate(new QueenSchedCtrl(cfg)) { dut =>
-            val d = new Driver(dut, cfg)
-            d.cycle(Some(d.offer(0 -> pollEq(0x1000, 0x5a5a), 1 -> signalEvent(1, 0x1))))
-            d.cycle()
-            d.cycle()
-            d.memReqs shouldBe Vector((0, BigInt(0x1000), BigInt(0)))
-            d.rdDataNext = Some(BigInt(1))
-            d.cycle()
-            d.writes shouldBe empty
-            // 复位间隔 8：失配后要等满 8 拍才重读。
-            for (_ <- 0 until 8) d.cycle()
-            d.memReqs.size shouldBe 1
-            d.cycle()
-            d.memReqs.size shouldBe 2
-            d.rdDataNext = Some(BigInt(0x5a5a))
-            d.cycle()
-            d.drain()
-            d.writes shouldBe Vector(Sw(false, 1, false, false, BigInt(1)))
-            d.consumed.size shouldBe 2
-        }
-    }
-
-    it should "program the polling interval through 0x02 and read it back" in {
-        val cfg = QueenConfig()
-        simulate(new QueenSchedCtrl(cfg)) { dut =>
-            val d = new Driver(dut, cfg)
-            d.cycle(Some(d.offer(0 -> qwr1(0x02, 3))))
-            d.drain()
-            d.cycle(Some(d.offer(0 -> qrd(0x02))))
-            d.drain()
-            d.resps shouldBe Vector((BigInt(3), false))
-            d.cycle(Some(d.offer(0 -> qwr1(0x02, 0))))
-            d.cycle()
-            d.wrErrs shouldBe Vector(Vector(0))
-            d.pollInterval shouldBe BigInt(3)
-            d.drain()
-        }
-    }
-
-    it should "program POLL_TIMEOUT through 0x03 and read it back" in {
-        val cfg = QueenConfig()
-        simulate(new QueenSchedCtrl(cfg)) { dut =>
-            val d = new Driver(dut, cfg)
-            d.cycle(Some(d.offer(0 -> qwr1(0x03, 20))))
-            d.drain()
-            d.pollTimeoutReg shouldBe BigInt(20)
-            d.cycle(Some(d.offer(0 -> qrd(0x03))))
-            d.drain()
-            d.resps shouldBe Vector((BigInt(20), false))
-            // 0 合法，表示禁用超时。
-            d.cycle(Some(d.offer(0 -> qwr1(0x03, 0))))
-            d.drain()
-            d.pollTimeoutReg shouldBe BigInt(0)
-            d.wrErrs shouldBe empty
-        }
-    }
-
-    it should "abort POLL_EQ on timeout but wait for the outstanding READ" in {
-        val cfg = QueenConfig()
-        simulate(new QueenSchedCtrl(cfg)) { dut =>
-            val d = new Driver(dut, cfg)
-            d.cycle(Some(d.offer(0 -> qwr1(0x03, 4))))
-            d.drain()
-            d.cycle(Some(d.offer(0 -> pollEq(0x1000, 0x5a5a), 1 -> signalEvent(1, 0x1))))
-            d.cycle()
-            d.cycle()
-            d.memReqs.size shouldBe 1
-            for (_ <- 0 until 3) d.cycle()
-            d.timeouts shouldBe 0
-            // 计数到 0 但 READ 还没回：不得放行，否则陈旧响应会配到下一条 POLL_EQ。
-            d.cycle()
-            d.timeouts shouldBe 0
-            d.writes shouldBe empty
-            d.rdDataNext = Some(BigInt(1))
-            d.cycle()
-            d.timeouts shouldBe 1
-            d.drain()
-            d.writes shouldBe Vector(Sw(false, 1, false, false, BigInt(1)))
-            d.consumed.size shouldBe 3
-        }
-    }
-
-    it should "abort immediately when the timeout expires with no READ outstanding" in {
-        val cfg = QueenConfig()
-        simulate(new QueenSchedCtrl(cfg)) { dut =>
-            val d = new Driver(dut, cfg)
-            d.cycle(Some(d.offer(0 -> qwr1(0x03, 6))))
-            d.drain()
-            d.cycle(Some(d.offer(0 -> pollEq(0x1000, 0x5a5a))))
-            d.cycle()
-            d.cycle()
-            d.rdDataNext = Some(BigInt(1))
-            d.cycle()
-            d.memReqs.size shouldBe 1
-            for (_ <- 0 until 4) d.cycle()
-            d.timeouts shouldBe 0
-            d.cycle()
-            d.timeouts shouldBe 1
-            // 超时后不得再发 READ。
-            d.memReqs.size shouldBe 1
-            d.drain()
-        }
-    }
-
-    it should "poll forever when POLL_TIMEOUT is zero" in {
-        val cfg = QueenConfig()
-        simulate(new QueenSchedCtrl(cfg)) { dut =>
-            val d = new Driver(dut, cfg)
-            d.cycle(Some(d.offer(0 -> pollEq(0x1000, 0x5a5a))))
-            d.cycle()
-            d.cycle()
-            for (_ <- 0 until 30) d.cycle()
-            d.timeouts shouldBe 0
-            d.memReqs.size shouldBe 1
-            d.rdDataNext = Some(BigInt(0x5a5a))
-            d.cycle()
-            d.drain()
-            d.consumed.size shouldBe 1
-        }
-    }
-
-    it should "issue ATOMIC_RMW without blocking the dispatch point" in {
-        val cfg = QueenConfig()
-        simulate(new QueenSchedCtrl(cfg)) { dut =>
-            val d = new Driver(dut, cfg)
-            val cmds = Vector(atomicRmw(0, 0x2000, 1), atomicRmw(1, 0x2004, 2),
-                atomicRmw(2, 0x2008, 4), atomicRmw(0, 0x200c, 8))
-            d.cycle(Some(d.offer(cmds.zipWithIndex.map { case (c, i) => i -> c }: _*)))
-            d.drain()
-            d.memReqs shouldBe Vector((1, BigInt(0x2000), BigInt(1)),
-                (2, BigInt(0x2004), BigInt(2)), (3, BigInt(0x2008), BigInt(4)),
-                (1, BigInt(0x200c), BigInt(8)))
-            d.memInflight.size shouldBe 4
-            d.consumed shouldBe cmds
-        }
-    }
-
-    it should "map aux=3 to an atomic swap" in {
-        val cfg = QueenConfig()
-        simulate(new QueenSchedCtrl(cfg)) { dut =>
-            val d = new Driver(dut, cfg)
-            val cmd = atomicRmw(3, 0x2010, 0x55)
-            d.cycle(Some(d.offer(0 -> cmd)))
-            d.drain()
-            d.memReqs shouldBe Vector((4, BigInt(0x2010), BigInt(0x55)))
-            d.consumed shouldBe Vector(cmd)
-        }
-    }
-
-    it should "hold ATOMIC_RMW while the memory master refuses the request" in {
-        val cfg = QueenConfig()
-        simulate(new QueenSchedCtrl(cfg)) { dut =>
-            val d = new Driver(dut, cfg)
-            d.memReqReady = false
-            d.cycle(Some(d.offer(0 -> atomicRmw(0, 0x2000, 1))))
-            for (_ <- 0 until 4) d.cycle()
-            d.memReqs shouldBe empty
-            d.memReqReady = true
-            d.drain()
-            d.memReqs.size shouldBe 1
-        }
-    }
-
-    it should "flag an unaligned polling or atomic address without issuing a request" in {
-        val cfg = QueenConfig()
-        simulate(new QueenSchedCtrl(cfg)) { dut =>
-            val d = new Driver(dut, cfg)
-            d.cycle(Some(d.offer(0 -> pollEq(0x1002, 1))))
-            d.cycle()
-            d.addrErrs shouldBe 1
-            d.memReqs shouldBe empty
-            d.drain()
-            d.cycle(Some(d.offer(0 -> atomicRmw(0, 0x2001, 1))))
-            d.cycle()
-            d.addrErrs shouldBe 2
-            d.memReqs shouldBe empty
-            d.drain()
         }
     }
 
@@ -742,6 +457,31 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
         }
     }
 
+    it should "program and read back SRC_ALLOW through QWR1 only" in {
+        val cfg = QueenConfig(numSources = 2)
+        simulate(new QueenSchedCtrl(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            // 复位全 1：两个来源都允许 GEMM 与 DMA。
+            Vector(0x80, 0x81).foreach { a =>
+                d.cycle(Some(d.offer(0 -> qrd(a))))
+                d.drain()
+            }
+            d.resps shouldBe Vector((BigInt(3), false), (BigInt(3), false))
+            d.cycle(Some(d.offer(0 -> qwr1(0x80, 0x1), 1 -> qwr1(0x81, 0x2),
+                2 -> qwr1(0x82, 0x3))))
+            d.cycle()
+            d.wrErrs shouldBe Vector(Vector(2))
+            d.srcAllowReg shouldBe Vector(BigInt(1), BigInt(2))
+            d.drain()
+            d.resps = Vector.empty
+            Vector(0x80, 0x81, 0x82).foreach { a =>
+                d.cycle(Some(d.offer(0 -> qrd(a))))
+                d.drain()
+            }
+            d.resps shouldBe Vector((BigInt(1), false), (BigInt(2), false), (BigInt(0), true))
+        }
+    }
+
     it should "report the queue pointers and state the decoder drives" in {
         val cfg = QueenConfig()
         simulate(new QueenSchedCtrl(cfg)) { dut =>
@@ -775,10 +515,11 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
                             case 1 => signalTimeline(rng.nextInt(8), rng.nextInt(1 << 20),
                                 rng.nextBoolean())
                             case 2 => traceTag(rng.nextInt(1 << 20))
-                            case 3 => qwr1(rng.nextInt(4), rng.nextInt(1 << 20))
+                            case 3 => qwr1(Vector(0, 1, 2, 3, 0x70, 0x71, 0x72, 0x73, 0x80)(
+                                rng.nextInt(9)), rng.nextInt(1 << 20))
                             case 4 => qwr2(rng.nextInt(3), rng.nextInt(1 << 20), rng.nextInt(1 << 20))
-                            case _ => qrd(Vector(0x00, 0x40, 0x5f, 0x60, 0x68, 0x6c, 0x7f)(
-                                rng.nextInt(7)), rng.nextInt(32))
+                            case _ => qrd(Vector(0x00, 0x40, 0x5f, 0x60, 0x68, 0x6c, 0x7f, 0x80)(
+                                rng.nextInt(8)), rng.nextInt(32))
                         })
                     }
                     if (p.exists(_.nonEmpty)) {
@@ -792,7 +533,6 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
                 d.faultKind = rng.nextInt(4)
                 d.faultEndpoint = rng.nextInt(4)
                 d.faultCode = rng.nextInt(256)
-                d.idleIn = rng.nextBoolean()
                 if (d.cycle(pending)) pending = None
             }
             while (pending.nonEmpty) { if (d.cycle(pending)) pending = None }

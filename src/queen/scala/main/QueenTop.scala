@@ -30,6 +30,8 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
         val dmaTrace = Valid(new QueenTraceRecord(cfg))
         val schedTrace = Valid(new QueenTraceRecord(cfg))
         val memAxi = master(Axi4(cfg.memAxiConfig))
+        val eventApb = slave(Apb4(Apb4Config(addressWidth = cfg.xlen, dataWidth = 32,
+            useSlaveError = true)))
         val flushReq = Input(Bool())
         val flushAck = Output(Bool())
         val gemmFlushReq = Output(Bool())
@@ -48,12 +50,15 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     })
 
     private val decoder = Module(new QueenDsaDecoder(cfg))
+    private val gemmSync = Module(new QueenEndpointSync(cfg, 0))
+    private val dmaSync = Module(new QueenEndpointSync(cfg, 1))
     private val gemmCtrl = Module(new QueenEndpointCtrl(cfg))
     private val dmaCtrl = Module(new QueenEndpointCtrl(cfg))
     private val gemmAdapter = Module(new QueenDsaAdapter(cfg))
     private val dmaAdapter = Module(new QueenDsaAdapter(cfg))
     private val schedCtrl = Module(new QueenSchedCtrl(cfg))
     private val sync = Module(new QueenSyncState(cfg))
+    private val eventSlave = Module(new QueenEventSlave(cfg))
     private val qrd = Module(new QueenQrdTracker(cfg))
     private val mem = Module(new QueenMemMaster(cfg))
     private val arb = Module(new QueenMemArbiter(cfg))
@@ -67,18 +72,23 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     decoder.io.flushing := flush.io.flushing
     decoder.io.qBase := schedCtrl.io.qBase
     decoder.io.qCap := schedCtrl.io.qCap
+    decoder.io.srcAllow := schedCtrl.io.srcAllow
     schedCtrl.io.qWptr := decoder.io.qWptr
     schedCtrl.io.qRptr := decoder.io.qRptr
     schedCtrl.io.qState := decoder.io.qState
     qrd.io.markDummy := flush.io.start
     qrd.io.flushing := flush.io.flushing
     io.asyncRd <> qrd.io.asyncRd
-    qrd.io.resp(0) <> io.gemmResp
-    qrd.io.resp(1) <> io.dmaResp
+    qrd.io.resp(0) <> gemmSync.io.resp
+    qrd.io.resp(1) <> dmaSync.io.resp
     qrd.io.resp(2) <> schedCtrl.io.resp
+    gemmSync.io.devResp <> io.gemmResp
+    dmaSync.io.devResp <> io.dmaResp
 
-    gemmCtrl.io.in <> decoder.io.gemm
-    dmaCtrl.io.in <> decoder.io.dma
+    gemmSync.io.in <> decoder.io.gemm
+    dmaSync.io.in <> decoder.io.dma
+    gemmCtrl.io.in <> gemmSync.io.out
+    dmaCtrl.io.in <> dmaSync.io.out
     gemmAdapter.io.in <> gemmCtrl.io.out
     dmaAdapter.io.in <> dmaCtrl.io.out
     io.gemm <> gemmAdapter.io.out
@@ -87,13 +97,29 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     io.gemmTrace <> gemmCtrl.io.trace
     io.dmaTrace <> dmaCtrl.io.trace
     io.schedTrace <> schedCtrl.io.trace
-    schedCtrl.io.memReq <> mem.io.req
+
+    // 两个端点的 poll/atomic 轮询进同一个内存主接口；rdData/err 按请求序退休，
+    // 用一条归属 FIFO 把结果交回发出请求的端点。
+    private val pollArb = Module(new RRArbiter(new QueenMemReq(cfg), 2))
+    pollArb.io.in(0) <> gemmSync.io.memReq
+    pollArb.io.in(1) <> dmaSync.io.memReq
+    mem.io.req <> pollArb.io.out
+    private val pollOwner = Module(new Queue(UInt(1.W), cfg.memInflightDepth))
+    pollOwner.io.enq.valid := mem.io.req.fire
+    pollOwner.io.enq.bits := pollArb.io.chosen
+    pollOwner.io.deq.ready := mem.io.retire
+    gemmSync.io.rdData.valid := mem.io.rdData.valid && pollOwner.io.deq.bits === 0.U
+    gemmSync.io.rdData.bits := mem.io.rdData.bits
+    dmaSync.io.rdData.valid := mem.io.rdData.valid && pollOwner.io.deq.bits === 1.U
+    dmaSync.io.rdData.bits := mem.io.rdData.bits
+    gemmSync.io.memUsed := mem.io.used
+    dmaSync.io.memUsed := mem.io.used
+    private val gemmMemErr = mem.io.err && pollOwner.io.deq.bits === 0.U
+    private val dmaMemErr = mem.io.err && pollOwner.io.deq.bits === 1.U
     arb.io.masters(0) <> mem.io.axi
     arb.io.masters(1) <> decoder.io.gemmAxi
     arb.io.masters(2) <> decoder.io.dmaAxi
     io.memAxi <> arb.io.out
-    schedCtrl.io.rdData := mem.io.rdData
-    schedCtrl.io.memUsed := mem.io.used
     mem.io.drop := flush.io.flushing
 
     gemmCtrl.io.events := sync.io.events
@@ -104,6 +130,8 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     dmaCtrl.io.backendIdle := dmaAdapter.io.idle
     gemmCtrl.io.flushing := flush.io.flushing
     dmaCtrl.io.flushing := flush.io.flushing
+    gemmSync.io.flushing := flush.io.flushing
+    dmaSync.io.flushing := flush.io.flushing
     gemmAdapter.io.flushing := flush.io.flushing
     dmaAdapter.io.flushing := flush.io.flushing
     schedCtrl.io.flushing := flush.io.flushing
@@ -111,8 +139,8 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     gemmAdapter.io.deviceIdle := io.gemmDeviceIdle
     dmaAdapter.io.deviceIdle := io.dmaDeviceIdle
     private val dispatchIdle = decoder.io.idle &&
-        gemmCtrl.io.idle && gemmAdapter.io.idle && dmaCtrl.io.idle && dmaAdapter.io.idle
-    schedCtrl.io.idleIn := dispatchIdle
+        gemmSync.io.idle && gemmCtrl.io.idle && gemmAdapter.io.idle &&
+        dmaSync.io.idle && dmaCtrl.io.idle && dmaAdapter.io.idle
     io.idle := dispatchIdle && schedCtrl.io.idle && qrd.io.idle && mem.io.idle && flush.io.idle
 
     flush.io.trig := schedCtrl.io.flushTrig
@@ -139,7 +167,11 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     sync.io.completion(2).valid := vpuCompValid
     sync.io.completion(2).bits := io.vpuCompletion.bits
     sync.io.clear := flush.io.clearState
-    sync.io.sw := schedCtrl.io.sw
+    sync.io.sw(0) := gemmSync.io.sw
+    sync.io.sw(1) := dmaSync.io.sw
+    sync.io.sw(2) := schedCtrl.io.sw
+    io.eventApb <> eventSlave.io.apb
+    sync.io.remote := eventSlave.io.set
     io.events := sync.io.events
     io.timelines := sync.io.timelines
     schedCtrl.io.events := sync.io.events
@@ -150,14 +182,18 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     private val faultEndpoint = RegInit(0.U(2.W))
     private val faultCode = RegInit(0.U(cfg.faultCodeWidth.W))
 
-    // kind: 0=设备执行错误（code 透传设备私有码）1=配置写非法地址 2=timeline 显式回退
+    // kind: 0=设备执行错误（code 透传设备私有码）1=配置写非法地址 2=timeline 赋值被抑制
     //       3=polling/atomic 内存错误（code 0=总线错误 1=地址未对齐 2=POLL_EQ 超时）
     //       4=QRD 读错误（设备只回一个 err 位，无更多码，code 恒 0）
-    //       5=指令队列（code 0=队列访存总线错误 1=基址/容量配置非法）
+    //       5=指令队列（code 0=队列访存总线错误 1=基址/容量配置非法 2=来源越权）
     // endpoint: 0=GEMM 1=DMA 2=VPU 3=SCHED
     private case class FaultSrc(cond: Bool, kind: Int, ep: UInt, code: UInt)
     // cfgErr 是电平：软件把配置改坏的那一刻报一次，改好之前持续为 1 会让 fault 无法被清除。
     private val qCfgErrRise = decoder.io.qCfgErr.map(e => e && !RegNext(e, false.B))
+    private def pollFault(syncPt: QueenEndpointSync, memErr: Bool, ep: Int) =
+        FaultSrc(syncPt.io.addrErr || memErr || syncPt.io.timeout, 3, ep.U,
+            Mux(syncPt.io.addrErr, 1.U,
+                Mux(syncPt.io.timeout, 2.U, 0.U(cfg.faultCodeWidth.W))))
     private val srcs = Seq(
         FaultSrc(gemmCompValid && io.gemmCompletion.bits.error, 0, 0.U,
             io.gemmCompletion.bits.code),
@@ -167,19 +203,22 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
             io.vpuCompletion.bits.code),
         FaultSrc(io.gemmWrErr.asUInt.orR, 1, 0.U, 0.U(cfg.faultCodeWidth.W)),
         FaultSrc(io.dmaWrErr.asUInt.orR, 1, 1.U, 0.U(cfg.faultCodeWidth.W)),
+        FaultSrc(gemmSync.io.wrErr, 1, 0.U, 0.U(cfg.faultCodeWidth.W)),
+        FaultSrc(dmaSync.io.wrErr, 1, 1.U, 0.U(cfg.faultCodeWidth.W)),
         FaultSrc(schedCtrl.io.wrErr.asUInt.orR, 1, 3.U, 0.U(cfg.faultCodeWidth.W)),
-        FaultSrc(schedCtrl.io.addrErr || mem.io.err || schedCtrl.io.timeout, 3, 3.U,
-            Mux(schedCtrl.io.addrErr, 1.U,
-                Mux(schedCtrl.io.timeout, 2.U, 0.U(cfg.faultCodeWidth.W)))),
+        pollFault(gemmSync, gemmMemErr, 0),
+        pollFault(dmaSync, dmaMemErr, 1),
         // QRD 在途表的来源编码 2 是 SCHED，fault endpoint 编码里 SCHED 是 3。
         FaultSrc(qrd.io.rdError.valid, 4,
             Mux(qrd.io.rdError.bits === 2.U, 3.U, qrd.io.rdError.bits),
             0.U(cfg.faultCodeWidth.W)),
-        FaultSrc(sync.io.rollback, 2, 3.U, sync.io.rollbackId.pad(cfg.faultCodeWidth)),
+        FaultSrc(sync.io.timelineErr, 2, 3.U, sync.io.timelineErrId.pad(cfg.faultCodeWidth)),
         FaultSrc(decoder.io.qBusErr(0), 5, 0.U, 0.U(cfg.faultCodeWidth.W)),
         FaultSrc(decoder.io.qBusErr(1), 5, 1.U, 0.U(cfg.faultCodeWidth.W)),
         FaultSrc(qCfgErrRise(0), 5, 3.U, 1.U(cfg.faultCodeWidth.W)),
-        FaultSrc(qCfgErrRise(1), 5, 3.U, 1.U(cfg.faultCodeWidth.W)))
+        FaultSrc(qCfgErrRise(1), 5, 3.U, 1.U(cfg.faultCodeWidth.W)),
+        FaultSrc(decoder.io.srcFault(0), 5, 0.U, 2.U(cfg.faultCodeWidth.W)),
+        FaultSrc(decoder.io.srcFault(1), 5, 1.U, 2.U(cfg.faultCodeWidth.W)))
     private val sel = VecInit(srcs.map(_.cond))
     private val idx = PriorityEncoder(sel)
     private def field(get: FaultSrc => UInt): UInt =

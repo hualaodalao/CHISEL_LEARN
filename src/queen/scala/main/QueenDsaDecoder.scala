@@ -27,6 +27,10 @@ class QueenDsaDecoder(val cfg: QueenConfig) extends Module {
         val qState = Output(Vec(2, UInt(3.W)))
         val qBusErr = Output(Vec(2, Bool()))
         val qCfgErr = Output(Vec(2, Bool()))
+        // 每个来源的越权掩码：bit0 允许 GEMM、bit1 允许 DMA，SCHED 恒允许。
+        val srcAllow = Input(Vec(cfg.numSources, UInt(2.W)))
+        // 本拍被 accept 后丢弃的越权 lane，按端点分：0 = GEMM、1 = DMA。
+        val srcFault = Output(Vec(2, Bool()))
         val gemmAxi = master(Axi4(cfg.memAxiConfig))
         val dmaAxi = master(Axi4(cfg.memAxiConfig))
         val idle = Output(Bool())
@@ -37,27 +41,41 @@ class QueenDsaDecoder(val cfg: QueenConfig) extends Module {
     private val SCHED = 3
 
     private def hasLane(packet: Vec[Valid[QueenDsaCommand]], endpoint: Int): Bool =
-        packet.map(lane => lane.valid && lane.bits.inst(31, 30) === endpoint.U).reduce(_ || _)
+        packet.zipWithIndex.map { case (lane, i) =>
+            lane.valid && !batchDenied(i) && lane.bits.inst(31, 30) === endpoint.U
+        }.reduce(_ || _)
 
     private def selectLanes(packet: Vec[Valid[QueenDsaCommand]], endpoint: Int):
-        Vec[Valid[QueenDsaCommand]] = VecInit(packet.map { lane =>
+        Vec[Valid[QueenDsaCommand]] = VecInit(packet.zipWithIndex.map { case (lane, i) =>
         val out = Wire(Valid(new QueenDsaCommand(cfg)))
-        val hit = lane.valid && lane.bits.inst(31, 30) === endpoint.U
+        val hit = lane.valid && !batchDenied(i) && lane.bits.inst(31, 30) === endpoint.U
         out.valid := hit
         out.bits := Mux(hit, lane.bits, 0.U.asTypeOf(chiselTypeOf(lane.bits)))
         out
     })
 
+    /** 越权 lane 在 accept 时判定：来源掩码不覆盖该端点，或该队列容量为 0，都算越权。
+      * 来源编号超出 numSources 时按全 0 掩码处理，同样越权。 */
+    private def srcAllowOf(src: UInt): UInt =
+        if (cfg.numSources == 1) Mux(src === 0.U, io.srcAllow(0), 0.U(2.W))
+        else Mux(src < cfg.numSources.U, io.srcAllow(src), 0.U(2.W))
+
     private val pending = RegInit(VecInit(Seq.fill(cfg.instructionLanes)(false.B)))
     private val pendingInst = Reg(Vec(cfg.instructionLanes, UInt(32.W)))
+    private val pendingDenied = RegInit(VecInit(Seq.fill(cfg.instructionLanes)(false.B)))
     private val batch = Wire(Vec(cfg.instructionLanes, Valid(new QueenDsaCommand(cfg))))
+    private val denied = Wire(Vec(cfg.instructionLanes, Bool()))
+    private val deniedFire = Wire(Vec(cfg.instructionLanes, Bool()))
+    private val batchDenied = Wire(Vec(cfg.instructionLanes, Bool()))
 
     for (i <- 0 until cfg.instructionLanes) {
         pending(i) := io.inst(i).fire && !io.flushing
+        pendingDenied(i) := io.inst(i).fire && !io.flushing && denied(i)
         when(io.inst(i).fire && !io.flushing) {
             pendingInst(i) := io.inst(i).bits.inst
         }
         batch(i).valid := pending(i)
+        batchDenied(i) := pending(i) && pendingDenied(i)
         batch(i).bits.inst := Mux(pending(i), pendingInst(i), 0.U)
         val r1 = io.regRead(2 * i)
         val r2 = io.regRead(2 * i + 1)
@@ -122,8 +140,9 @@ class QueenDsaDecoder(val cfg: QueenConfig) extends Module {
         val cmd = inst(29, 26)
         val aux = inst(11, 7)
         val isCtrl = funct3 === 3.U
-        val schedOnly = cmd === 3.U || cmd === 4.U || cmd === 6.U || cmd === 8.U || cmd === 10.U
-        val gemmDmaOnly = cmd === 0.U || cmd === 9.U
+        val schedOnly = cmd === 10.U
+        // POLL_EQ/ATOMIC_RMW 由端点队列自己的同步执行点执行，只接受 GEMM/DMA。
+        val gemmDmaOnly = cmd === 0.U || cmd === 6.U || cmd === 8.U || cmd === 9.U
         val noSched = cmd === 1.U || cmd === 2.U
         val auxZero = cmd === 0.U || cmd === 5.U || cmd === 6.U || cmd === 9.U || cmd === 10.U
         val auxHiZero = cmd === 2.U || cmd === 3.U
@@ -173,24 +192,32 @@ class QueenDsaDecoder(val cfg: QueenConfig) extends Module {
         val isQwr = inst(14, 12) === 0.U || inst(14, 12) === 1.U
         val isRun = inst(14, 12) === 3.U && inst(29, 26) === 9.U
         val isQrd = inst(14, 12) === 2.U
+        val allow = srcAllowOf(io.inst(i).bits.source)
+        denied(i) := (endpoint === GEMM.U && (!allow(0) || io.qCap(0) === 0.U)) ||
+            (endpoint === DMA.U && (!allow(1) || io.qCap(1) === 0.U))
         val resourceReady = io.flushing ||
             (endpoint === GEMM.U) && gemmReady ||
             (endpoint === DMA.U) && dmaReady ||
             (endpoint === SCHED.U) && schedReady
         val qrdRoom = (io.qrdUsed +& qrdCnt +& isQrd.asUInt) <= cfg.qrdDepth.U
-        ready(i) := resourceReady && !blocked(i) && (!isQrd || qrdRoom)
+        // 越权 lane 照常 accept（否则发起方会一直等 ready），但不入队、不开/关组。
+        ready(i) := !blocked(i) && (!isQrd || qrdRoom) && (denied(i) || resourceReady)
         val fire = io.inst(i).valid && ready(i)
+        deniedFire(i) := fire && denied(i)
         qrdCnt = qrdCnt + Mux(fire && isQrd, 1.U, 0.U)
         io.qrdAlloc(i).valid := fire && isQrd
         io.qrdAlloc(i).bits.pc := io.inst(i).bits.pc
         io.qrdAlloc(i).bits.rdIndex := inst(11, 7)
         io.qrdAlloc(i).bits.source := Mux(endpoint === SCHED.U, 2.U, endpoint)
-        io.qrdAlloc(i).bits.dummy := io.flushing
+        // 被丢弃的读拿不到响应，只能按 dummy 出队，否则发起方会一直等写回。
+        io.qrdAlloc(i).bits.dummy := io.flushing || denied(i)
         // openGroup folds in lane order so a QWR and a RUN in the same packet stay ordered.
         gOpen = Mux(endpoint === GEMM.U,
-            Mux(fire && isQwr, true.B, Mux(fire && isRun, false.B, gOpen)), gOpen)
+            Mux(fire && isQwr && !denied(i), true.B,
+                Mux(fire && isRun && !denied(i), false.B, gOpen)), gOpen)
         dOpen = Mux(endpoint === DMA.U,
-            Mux(fire && isQwr, true.B, Mux(fire && isRun, false.B, dOpen)), dOpen)
+            Mux(fire && isQwr && !denied(i), true.B,
+                Mux(fire && isRun && !denied(i), false.B, dOpen)), dOpen)
     }
     gemmOpen := Mux(io.flushing, false.B, gOpen)
     dmaOpen := Mux(io.flushing, false.B, dOpen)
@@ -205,6 +232,11 @@ class QueenDsaDecoder(val cfg: QueenConfig) extends Module {
 
     for (i <- 0 until cfg.instructionLanes) {
         io.inst(i).ready := ready(i)
+    }
+
+    for (k <- 0 until 2) {
+        io.srcFault(k) := !io.flushing && VecInit((0 until cfg.instructionLanes).map(i =>
+            deniedFire(i) && io.inst(i).bits.inst(31, 30) === k.U)).asUInt.orR
     }
 
     io.idle := gemmQueue.io.idle && dmaQueue.io.idle &&

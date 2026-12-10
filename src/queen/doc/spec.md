@@ -1,8 +1,8 @@
 # Queen 硬件规格
 
-文档版本：`v8.0.0`
+文档版本：`v11.0.0`
 
-修订日期：`2026-12-09`
+修订日期：`2026-12-10`
 
 ## 版本控制
 
@@ -20,6 +20,9 @@
 
 | 版本号 | 日期 | 修改内容 | 相关 Feature ID |
 |---|---|---|---|
+| v11.0.0 | 2026-12-10 | **多来源越权检测落地（不兼容的 CPU 侧端口变更）**：`QueenIssue` 新增 `source`（`sourceWidth = max(1, log2Ceil(numSources))` bit），`QueenConfig` 新增 `numSources`（默认 1）。新增 SCHED 寄存器区 **`0x80 + s SRC_ALLOW[s]`**（RW、复位全 1、**只接受 `QWR1`**）：bit0 允许 GEMM、bit1 允许 DMA，SCHED 恒允许。越权在**前端 accept 时**判定，命中条件为「来源掩码未覆盖该端点」「来源编号越界（`>= numSources`）」或「该端点 `Q_CAP_* = 0`」三者之一。**越权 lane 照常 `fire`（否则发起方会一直等 `ready`）但不入队、不开/关 openGroup**，并报 **fault kind=5/code 2**（endpoint = 被拒端点，0=GEMM、1=DMA）。被丢弃的 `QRD` 按 `dummy` 分配，在途表立即回 `0xdeadbeef` 退休且**不报 `rdError`**，避免发起方等写回。`cfgErr`（基址未 64 字节对齐 / 容量越界 / `cap > cmdRingDepth`）仍保持「不准入 + kind=5/code 1」，不重复报越权。`QueenDsaDecoder` 新增 `srcAllow` 输入与 `srcFault` 输出 | QN-F003、QN-F005、QN-F025、QN-F032、QN-F038 |
+| v10.0.0 | 2026-12-09 | **`POLL_EQ`/`ATOMIC_RMW`/`SIGNAL_*` 的执行点从 SCHED 搬到各端点队列（不兼容的 ISA 与寄存器变更）**。新增 `QueenEndpointSync`（GEMM/DMA 各一个，接在队列读侧与 `QueenEndpointCtrl` **之间**）：每端点一套 poll 状态机与超时中止、`ATOMIC_RMW` 发出即放行、`SIGNAL_EVENT`/`SIGNAL_TIMELINE` 按本队列程序序执行。**endpoint 合法性放开**：`POLL_EQ`(cmd 6)/`ATOMIC_RMW`(cmd 8) 只允许 GEMM/DMA，`SIGNAL_TIMELINE`(3)/`SIGNAL_EVENT`(4) 允许 GEMM/DMA/SCHED（原来这四条都必须是 SCHED）；`RUN`/`FENCE` 仍 GEMM/DMA 专属，`WAIT_*` 仍不可发 SCHED。**`POLL_EQ` 只阻塞本队列队头**，另一条队列照常执行；SCHED 通路的 fault 清除写不再被任何队列里未完成的 `POLL_EQ` 挡住。**删除 SCHED `0x02 POLL_INTERVAL` / `0x03 POLL_TIMEOUT`**（读回 `err=1/data=0`，写报 `wrErr`），改为每条队列自己的 Queen 内部窗口 **`0x300..0x3FF`**：`0x300+0x10q` = `POLL_INTERVAL`（RW，复位 8，写 0 非法）、`0x301+0x10q` = `POLL_TIMEOUT`（RW，复位 0=禁用），q=0 GEMM / 1 DMA；`0x320..0x36F` 预留给循环参数、`0x370..0x3FF` 保留。窗口地址的 `QWR1`/`QRD` 在队列读侧被 Queen 拦截，**不转发给设备**：`QWR1` 只接受本队列的窗口地址，`QRD` 由 Queen 直接应答，且必须等该端点已转发给设备的 QRD 全部应答后才应答（保序）。两条队列的 poll/atomic 经 `RRArbiter` 共用**一个** `QueenMemMaster`，用 `pollOwner` 在途 FIFO 把 `rdData`/`err` 路由回发起端点。`QueenSyncState.io.sw` 由 1 路改为 3 路（GEMM/DMA/SCHED），同拍多路显式赋值同一条 timeline 时抑制该次赋值并报 kind=2。**kind=3 fault 的 endpoint 由固定 3 改为实际端点**（0=GEMM、1=DMA），kind=2 仍属 SCHED | QN-F006、QN-F018、QN-F019、QN-F021、QN-F022、QN-F023、QN-F025、QN-F026、QN-F032、QN-F037 |
+| v9.0.0 | 2026-12-09 | **新增顶层 APB4 从口 `eventApb`（不兼容的顶层端口变更）**：事件区开放总线侧「写 1 置位」，供 SoC 内其它主机发布事件。新增 `QueenEventSlave`（复用 `src/utils/bus/amba4/apb` 的 `Apb4`/`Apb4Config`，`useSlaveError = true`，地址宽 32、数据宽 32）：只解码 `0x40..0x5F`（事件组 0..31），`PWDATA` 按位作为置位掩码、`PSTRB` 未覆盖的字节按 0 处理，`PREADY` 恒 1，访问在 access 相位当拍生效；读访问与事件区以外的写访问不产生任何副作用并回 `PSLVERR`。`QueenSyncState` 新增第三个置位源 `remote`（`Valid{group, mask}`），并入同一表达式 `events(g) := (events(g) & ~swClr) | hwSet | swSet | remoteSet`——远端源**只能置位**，与本地清零同拍逐位置位优先，与硬件/软件置位同拍按位或；flush 仍清零。本地读通路（`QRD endpoint=SCHED` 读 `0x40..0x5F`）与 `io.events` 输出不变。SoC 侧地址译码与互联接入由集成方完成 | QN-F023、QN-F036 |
 | v8.0.0 | 2026-12-09 | **GEMM/DMA 指令队列由片上 SRAM FIFO 改为内存队列（不兼容的内部结构变更，顶层端口仍是一个 `memAxi`）**。新增 `QueenCmdQueueMem`（GEMM/DMA 各例化一个）：队列项定长 **64 字节**（lane i 占 12 字节 `inst`/`rs1`/`rs2`，偏移 48 处 4 字节 valid 掩码，其余保留），经 AXI4 写进系统内存；写侧 `in.fire` 即应答（`inst.fire` 语义不变），**已提交写指针只在 `RUN`/`QRD` 边界项的 B 响应返回后推进**，读侧只取已提交段、在途读深度 1（不预取）。`cmdRingDepth`（默认 16）改为**每端点内存队列条目数上限**，软件配的 `Q_CAP_*` 不得超过它；队列复位后**关闭**（`Q_CAP_* = 0`），软件必须先经 SCHED 写好 `Q_BASE_*`/`Q_CAP_*` 才能发第一条该端点指令。新增 `QueenMemArbiter` 做两级仲裁：poll/atomic（`QueenMemMaster`）严格优先，两条队列之间轮询；队列写与取指共用固定 ID `queueAxiId = memInflightDepth + 1`，与原子 ID 段（`1..memInflightDepth`）和读/内部读-改-写的 ID 0 都不重叠，响应靠发出序 FIFO 路由回原主口。新增 SCHED 寄存器区 **`0x70..0x78`**（`Q_BASE_GEMM/DMA`、`Q_CAP_GEMM/DMA`、`Q_WPTR_GEMM/DMA`、`Q_RPTR_GEMM/DMA`、`Q_OSTATE`），**只能由 `QWR1` 访问**（`QWR2` 的 `regBase` 只有 6 位，够不到 `0x70` 以上）。新增 **fault kind=5「指令队列」**（code 0=队列访存总线错误、1=基址/容量配置非法；endpoint 0=GEMM 队列、1=DMA 队列、3=SCHED 配置）。`qrdDepth` 定为**系统内 QRD 总数上限**（已 accept 未执行 + 执行中 + 已应答未退休），仍按 accept 分配。flush 清队列指针、未发出的项丢弃、在途响应按计数吞掉；已开头的 AW/W 突发必须发完。**D-8 越权（`SRC_ALLOW`）暂缓**：`QueenConfig` 无 `numSources`、`QueenIssue` 无 `source` 字段，故只落地「`Q_CAP_* = 0` 时该队列不准入」 | QN-F002、QN-F003、QN-F004、QN-F008、QN-F026、QN-F032 |
 | v7.0.0 | 2026-12-09 | **polling/atomic 访存口由 `memReq/memResp` 换成 AXI4 主口 `memAxi`（不兼容的顶层端口变更）**。`QueenConfig.memDepth` 更名为 **`memInflightDepth`**，把含义写死为「`QueenMemMaster` 在途表槽数 = 同时可接受的 `POLL_EQ`/`ATOMIC_RMW` 请求数上限」，避免与队列深度、总线 outstanding 混淆。`QueenMemMaster` 改为 AXI4 主口前端：`memDataBits` 默认 256（可选 32/64/128/256/512/1024）、全部单拍 32 位窄访问（`len=0`/`size=2`、`strb` 只置位目标 lane）；读与内部读-改-写固定 ID 0，`extAtomic=true` 时原子事务用唯一 ID=在途槽号+1，响应按 ID 归槽后**按请求序退休**——不再要求总线整体按请求序返回，只需满足 AXI「同 ID 按序、异 ID 可乱序」；同地址后发者等前笔完成；一笔写只要 AW/W 有一通道已握手就先补完另一通道。`ATOMIC_RMW` 新增 `SWAP`（`aux=2'b11`，无条件覆盖）；`extAtomic=true` 走 AXI5 ATOP（`ADD=0x10`/`CLR=0x11`/`SET=0x13` AtomicStore、`SWAP=0x30` AtomicSwap），`false` 走 Queen 内部先读后写（非原子，软件须保证目标地址期间不被并发写）。flush 期间停发命令、未发出的条目直接退休并抑制 `rdData`/`err`。**QRD 读错误改为照常写回**：出错读不再静默出队，以 `asyncRd` 回 `data=0xdeadbeef` 并同时记 fault kind=4，避免 CPU 侧等不到写回而挂死或重复完成 | QN-F008、QN-F009、QN-F021、QN-F022、QN-F026 |
 | v6.6.0 | 2026-11-27 | **GEMM/DMA 由共享命令 ring 改回各自私有 FIFO，存储从寄存器阵列改为可推断 SRAM**。原共享 ring 用 `Mem`（组合读）+ 两个读口，发射为 64×388 触发器阵列；现每端点一条 `chisel3.util.Queue(..., useSyncReadMem = true, hasFlush = true)`，即 1 写口 + 1 同步读口。库实现靠**前瞻读地址**（本拍若出队就提前读下一槽）让 SRAM 自身的输出寄存直接充当出口，故不需要额外出口寄存即维持每拍一条，出口延迟与原组合读版本相同（N+2）。`cmdRingDepth` 语义改为**每端点**槽数，默认 64→16；`inst.ready` 的 GEMM/DMA 准入由共用一条 `ringReady` 改为各看自己的余量，容量池化取消。删除 `writePtr`/双游标/`min(游标)` 回收记账。SCHED 1 级暂存、端点控制器、adapter、RegIf 全部零改动——它们只按 lane 序走数组，不依赖包边界。共享 ring 的原始理由（CPU 侧一条空槽判断，见 `DEEP_RESEARCH_hw_scheduler.md` 4.2）由本次反转取代，该文档作为历史评审记录保留不改。**顺带删除 `QueenDsaCommand.pc`**：该字段自 v6.4.0 起已无消费者，此前靠 firtool 死字段消除才不占位；换成 `SyncReadMem` 后写口驱动整个 bundle，firtool 不再消除它，发射宽度回升到 516 bit。现从 bundle 与前端 `pendingPc` 一并删除，每包存储宽度真实回到 388 bit（−24.8%），`pcWidth` 仍服务 `QueenIssue`/`QueenTrap`/`QueenQrdEntry` | QN-F003、QN-P002、QN-P003 |
@@ -130,10 +133,12 @@ Scalar Core decoder
    │ inst[lanes] / rs1,rs2[lanes]（次拍）
    ▼
 ┌──────────────────────────── Queen ────────────────────────────┐
-│ 前端合并 ──> endpoint 分流 ──┬─ 内存队列（GEMM/DMA 各一条）─┬─ GEMM adapter ──> GEMM
-│   (已实现)     (已实现)       │    QueenCmdQueueMem         └─ DMA  adapter ──> DMA
+│ 前端合并 ──> endpoint 分流 ──┬─ 内存队列（GEMM/DMA 各一条）─┬─ 端点同步执行点 ─┬─ GEMM adapter ──> GEMM
+│   (已实现)     (已实现)       │    QueenCmdQueueMem         │  QueenEndpointSync └─ DMA  adapter ──> DMA
+│                              │                             │  （poll/atomic/signal + 0x300..0x3FF 窗口）
 │                              └─ SCHED 暂存 ─ SchedCtrl ──┬─> 同步资源 / fault
-│                                                          └─> QueenMemMaster（poll）
+│                                                          └─> SIGNAL_*（SCHED 侧）
+│                       两个执行点 ─RRArbiter─> QueenMemMaster（poll/atomic）
 │                                        三主口 ──> QueenMemArbiter ──> memAxi
 │ asyncRd / trap / irq / idle  <── 前端与 Scheduler
 └───────────────────────────────────────────────────────────────┘
@@ -152,10 +157,10 @@ Scalar Core decoder
 |---|---|---|---|---|
 | QN-F001 | 多 lane 指令接收与次拍源操作数合并 | 已实现 | 每 lane 独立 `Decoupled` 接收；`rs1/rs2` 为无 ready 的 `Valid`，仅在 fire 次一周期采样 | 5.1 |
 | QN-F002 | endpoint 分流与整包 lane 有效标记 | 已实现 | 按 `inst[31:30]` 分入 GEMM/DMA/SCHED；`2'b10` 无目标队列；每包保留原始 lane 位置 | 5.2 |
-| QN-F003 | GEMM/DMA 各一条内存指令队列与 SCHED 暂存 | 已实现 | GEMM/DMA 各持一个 `QueenCmdQueueMem`：定长 64 字节队列项经 AXI4 写入系统内存，基址/容量由 SCHED `0x70..0x73` 配置，`Q_CAP_* = 0` 时该队列不准入；已提交写指针只在 `RUN`/`QRD` 边界项的 B 响应返回后推进，读侧只取已提交段、在途读深度 1；SCHED 仍为片上 1 级暂存；包内其余 lane 被标记无效 | 5.2 |
+| QN-F003 | GEMM/DMA 各一条内存指令队列与 SCHED 暂存 | 已实现 | GEMM/DMA 各持一个 `QueenCmdQueueMem`：定长 64 字节队列项经 AXI4 写入系统内存，基址/容量由 SCHED `0x70..0x73` 配置，`Q_CAP_* = 0` 时该端点指令按来源越权丢弃并报 kind=5/code 2（QN-F038）；已提交写指针只在 `RUN`/`QRD` 边界项的 B 响应返回后推进，读侧只取已提交段、在途读深度 1；SCHED 仍为片上 1 级暂存；包内其余 lane 被标记无效 | 5.2 |
 | QN-F004 | 整包出队握手与背压保持 | 已实现 | 出口为整包 `Decoupled`；`valid && !ready` 期间 payload 不变 | 5.2 |
-| QN-F005 | 入口背压与 lane 接受规则 | 已实现 | 不要求连续前缀；`inst.ready` 按目标资源容量预约，规则见 5.1 | 5.1 |
-| QN-F006 | 指令合法性检查与同步 trap | 已实现 | 检查 opcode/funct3/cmd/保留位/`regBase=63`/endpoint 约束（含 `endpoint=2'b10` 误路由）/`inst[25]` 规则/空组 `RUN`；只报程序序最早一条，其后 lane 不 fire；设备寄存器地址与执行期错误不在前端检测 | 5.3 |
+| QN-F005 | 入口背压与 lane 接受规则 | 已实现 | 不要求连续前缀；`inst.ready` 按目标资源容量预约，规则见 5.1；**越权 lane 不看目标资源余量**（`resourceReady`），仍受 `blocked` 与在途读表余量约束（QN-F038） | 5.1 |
+| QN-F006 | 指令合法性检查与同步 trap | 已实现 | 检查 opcode/funct3/cmd/保留位/`regBase=63`/endpoint 约束（含 `endpoint=2'b10` 误路由；`RUN`/`FENCE`/`POLL_EQ`/`ATOMIC_RMW` 只允许 GEMM/DMA；`WAIT_*` 不可发 SCHED；`SIGNAL_*` 三端点均可；`FLUSH` 固定 SCHED）/`inst[25]` 规则/空组 `RUN`；只报程序序最早一条，其后 lane 不 fire；设备寄存器地址与执行期错误不在前端检测 | 5.3 |
 | QN-F007 | 前端请求 entry 与退休时序 | 已实现 | **只有 QRD 是异步返回**：`QWR1/QWR2/QCTRL` 在 `inst.fire` 即满足 CPU 侧退休条件，Queen 侧不再为它们设 entry 或退休端口；`QRD` 的结果只由 `asyncRd` 表达，没有退休通告端口（QN-F008/F009）。fire 时已按目标资源容量预留空间（内存队列在途写槽/SCHED 暂存/在途读表），次拍操作数不可暂停 | 5.3 |
 | QN-F008 | QRD 顺序读响应表 | 已实现 | `QueenQrdTracker`：前端 accept 时按 lane 序分配 entry（一拍最多 `instructionLanes` 条），`qrdDepth` 个在途槽；GEMM/DMA/SCHED 各一个响应 FIFO 缓存早到响应，跨端点乱序到达仍按请求序写回；同端点响应保序是设备义务，故 entry 不存 regAddr。`qrdDepth` 是**系统内 QRD 总数上限**（已 accept 未执行 + 执行中 + 已应答未退休） | 5.4 |
 | QN-F009 | 异步标量写回 `asyncRd`（无退休端口） | 已实现 | 只有表头可驱动 `asyncRd`；`rd=x0` 不写回但仍执行读取，由 Queen 内部出队、不通知 CPU；**读错误照常以 `asyncRd` 写回 `0xdeadbeef` 哨兵值**（不产生 trap），同时记 fault kind=4；`asyncRd` 反压期间表头保持 | 5.4、接口 3.8 |
@@ -167,24 +172,27 @@ Scalar Core decoder
 | QN-F015 | `FENCE`（仅 GEMM/DMA 本地） | 已实现 | 队头等 `adapter.idle`（含设备强 idle）；`endpoint=SCHED`/`VPU` 为非法编码；不产生 CPU 可见事件 | 5.7 |
 | QN-F016 | `WAIT_EVENT` | 已实现 | 条件 `(event[group] & rs1) == rs1`；只查询不消费，不通知 CPU | 5.7 |
 | QN-F017 | `WAIT_TIMELINE` | 已实现 | 条件 `(int32_t)(completed[id] - target) >= 0`，8 个 32-bit timeline；回绕后仍正确判定 | 5.7 |
-| QN-F018 | `SIGNAL_TIMELINE` | 已实现 | 按 `rs1` 索引是否为 `x0` 决定自增或赋值，不看读回值；显式回退抑制更新并报 fault(kind=2) | 5.7 |
-| QN-F019 | `SIGNAL_EVENT` | 已实现 | `inst[25]` 为 set/clr；与硬件置位同拍冲突时逐位置位优先 | 5.7 |
+| QN-F018 | `SIGNAL_TIMELINE` | 已实现 | endpoint 可为 GEMM/DMA/SCHED，在**该端点自己的队列**里按程序序执行；按 `rs1` 索引是否为 `x0` 决定自增或赋值，不看读回值；显式回退抑制更新并报 fault(kind=2)；同拍多路显式赋值同一条 timeline 时抑制该次赋值并同样报 kind=2 | 5.7 |
+| QN-F019 | `SIGNAL_EVENT` | 已实现 | endpoint 可为 GEMM/DMA/SCHED，在该端点自己的队列里执行；`inst[25]` 为 set/clr；与硬件置位同拍冲突时逐位置位优先 | 5.7 |
 | QN-F020 | `TRACE_TAG` | 部分实现 | 在端点控制器/SCHED 控制器按 lane 序消费，不停等派发，并在消费当拍吐出记录（QN-F034）；记录流下游的协议、格式与存储未定 | 5.7、接口 6.2 |
-| QN-F021 | `POLL_EQ` | 已实现 | 4-byte 对齐 32-bit 读，间隔由 SCHED `0x02 POLL_INTERVAL` 给出（复位 8，写 0 非法）；**阻塞 SCHED 派发点**直到读值相等；`0x03 POLL_TIMEOUT`（复位 0=禁用）到期报 kind=3/code=2 并中止本命令、放行派发点，是否 flush 由软件决定；不产生 CPU 可见完成通知 | 5.7 |
-| QN-F022 | `ATOMIC_RMW` | 已实现 | `aux[1:0]` 为 ADD/CLR/SET/SWAP，必须映射为真实原子事务；**发出即放行**，最多 `memInflightDepth` 笔在途；不产生 CPU 可见完成通知 | 5.7 |
-| QN-F023 | timeline/event 资源、双更新源与 VPU 只读查询 | 部分实现 | `QueenSyncState` 已实现 32 event group × 32 bit 与 8 timeline × 32 bit、只读视图、硬件源（同拍三端点按位或/计数相加）与软件源（逐位置位优先、自增累加、回退抑制）；软件读通路已由 SCHED `QRD` 落地（QN-F032）；VPU 查询未实现 | 5.8 |
+| QN-F021 | `POLL_EQ` | 已实现 | endpoint 只能是 GEMM/DMA，在**本队列的 `QueenEndpointSync`** 执行：4-byte 对齐 32-bit 读，重读间隔由本队列窗口 `0x300+0x10q POLL_INTERVAL` 给出（复位 8，写 0 非法）；**只阻塞本队列队头**，另一条队列与 SCHED 通路照常推进；`0x301+0x10q POLL_TIMEOUT`（复位 0=禁用）到期报 kind=3/code=2 并中止本命令、放行本队列，在途 READ 未回时须等它回来，是否 flush 由软件决定；不产生 CPU 可见完成通知 | 5.7、8.3.2 |
+| QN-F022 | `ATOMIC_RMW` | 已实现 | endpoint 只能是 GEMM/DMA，在本队列的 `QueenEndpointSync` 执行；`aux[1:0]` 为 ADD/CLR/SET/SWAP，必须映射为真实原子事务；**发出即放行**，最多 `memInflightDepth` 笔在途（两条队列共用一个 `QueenMemMaster`）；不产生 CPU 可见完成通知 | 5.7 |
+| QN-F023 | timeline/event 资源、三端点软件源与 VPU 只读查询 | 部分实现 | `QueenSyncState` 已实现 32 event group × 32 bit 与 8 timeline × 32 bit、只读视图、硬件源（同拍三端点按位或/计数相加）、**三路软件源**（GEMM/DMA/SCHED 各一个 `QueenSyncWrite`，同拍按位或/按次累加，不丢任何一路；同拍多路显式赋值同一条 timeline 时抑制该次赋值并报 kind=2）与事件区总线从口的远端置位源（QN-F036，只置位）；软件读通路已由 SCHED `QRD` 落地（QN-F032）；VPU 查询未实现 | 5.8 |
 | QN-F024 | 完成通知计数与 level 中断 | 已移除 | V2 删除 Queen 侧通知机制：设备工作完成由设备自己的中断块上报，跨引擎条件由 event/timeline 表达。`POLL_EQ/ATOMIC_RMW` 已裁定为无 CPU 可见完成通知 | 5.8 |
-| QN-F025 | 异步 fault 汇总与恢复 | 已实现 | 只保留最新一条 `{valid, kind, endpoint, code}` + level `faultIrq`/`irq`；十三源固定优先级（completion GEMM/DMA/VPU > wrErr GEMM/DMA/SCHED > 内存错误 > QRD 读错误 > timeline 回退 > 队列总线错误 GEMM/DMA > 队列配置非法 GEMM/DMA），新错误优先于清除；清除由软件写 SCHED `0x00` 或 flush 清状态触发，顶层无 `faultClear` 端口；kind 0/1/2/3/4/5 分别为设备执行错误/写非法地址/回退/内存错误/QRD 读错误/指令队列，不瓜分设备码空间；不带 pc 归因 | 5.8 |
-| QN-F026 | polling/atomic 系统内存主接口 | 已实现 | `QueenMemMaster`：AXI4 主口（`memDataBits` 默认 256、`memInflightDepth` 默认 8 笔在途）；全部单拍 32 位窄访问（`len=0`/`size=2`，`strb` 只置位目标 lane）；读与内部读-改-写固定 ID 0，`extAtomic=true` 时原子事务用唯一 ID=槽号+1，响应按 ID 归槽、**退休按请求序**；同地址后发者等前笔完成；`extAtomic` 双路径（AXI5 ATOP / Queen 内部先读后写）；未对齐不发请求直接报 fault；flush 期间停发命令、未发出条目直接退休并抑制 `rdData`/`err`。**与两条指令队列共用顶层一个 `memAxi`**，经 `QueenMemArbiter` 仲裁：poll/atomic 严格优先，两条队列之间轮询 | 5.9 |
+| QN-F025 | 异步 fault 汇总与恢复 | 已实现 | 只保留最新一条 `{valid, kind, endpoint, code}` + level `faultIrq`/`irq`；十五源固定优先级（completion GEMM/DMA/VPU > wrErr GEMM/DMA/SCHED > 内存错误 > QRD 读错误 > timeline 回退 > 队列总线错误 GEMM/DMA > 队列配置非法 GEMM/DMA > 来源越权 GEMM/DMA），新错误优先于清除；清除由软件写 SCHED `0x00` 或 flush 清状态触发，顶层无 `faultClear` 端口；kind 0/1/2/3/4/5 分别为设备执行错误/写非法地址/回退/内存错误/QRD 读错误/指令队列（code 0=队列访存总线错误、1=基址/容量配置非法、**2=来源越权**），不瓜分设备码空间；**kind=3 的 endpoint 是发起该命令的端点（0=GEMM、1=DMA）**，kind=2 仍属 SCHED；不带 pc 归因 | 5.8 |
+| QN-F026 | polling/atomic 系统内存主接口 | 已实现 | `QueenMemMaster`：AXI4 主口（`memDataBits` 默认 256、`memInflightDepth` 默认 8 笔在途）；全部单拍 32 位窄访问（`len=0`/`size=2`，`strb` 只置位目标 lane）；读与内部读-改-写固定 ID 0，`extAtomic=true` 时原子事务用唯一 ID=槽号+1，响应按 ID 归槽、**退休按请求序**；同地址后发者等前笔完成；`extAtomic` 双路径（AXI5 ATOP / Queen 内部先读后写）；未对齐不发请求直接报 fault；flush 期间停发命令、未发出条目直接退休并抑制 `rdData`/`err`。**GEMM 与 DMA 两个端点执行点经 `RRArbiter` 共用这一个 `QueenMemMaster`**，在途 `pollOwner` FIFO 记下每笔请求的发起端点，把 `rdData`/`err` 路由回去；它与两条指令队列共用顶层一个 `memAxi`，经 `QueenMemArbiter` 仲裁：poll/atomic 严格优先于队列流量，两条队列之间轮询 | 5.9 |
 | QN-F027 | flush/reset 与不可撤销边界 | 已实现 | `QueenFlushCtrl`：三触发源（SCHED `0x01 RECOVER` 写 / `QCTRL FLUSH` cmd=10 / sys 广播 `flushReq`），两侧四相 req/ack；**req 有效期间全程停在 flush 态**；排空后再静默 `flushQuietCycles` 拍无扰动才回 ack，扰动重新计数；前端接受并丢弃、在途 QRD 回 `0xdeadbeef`、DSA 队列全丢、内存队列指针清零且未发出的项丢弃（在途响应按计数吞掉，已开头的 AW/W 突发必须发完）、迟到 completion 丢弃、event/timeline/fault/openGroup 清零；`inst.fire` 为不可撤销边界 | 5.9 |
-| QN-F028 | `idle` 与 busy 状态输出 | 已实现 | `QueenTop.idle` = 前端 + SCHED 控制器 + 两端点控制器 + 两 adapter（含设备强 idle）+ 在途读表（含响应 FIFO）+ 内存主接口 + flush 控制器全部空闲；队列 `idle` 含在途写与在途读；SCHED `IDLE` 寄存器口径不含在途读表与 flush 控制器 | 5.9 |
+| QN-F028 | `idle` 与 busy 状态输出 | 已实现 | `QueenTop.idle` = 前端 + SCHED 控制器 + 两端点控制器 + 两 adapter（含设备强 idle）+ 在途读表（含响应 FIFO）+ 内存主接口 + flush 控制器全部空闲；队列 `idle` 含在途写与在途读 | 5.9 |
 | QN-F029 | GEMM/DMA 硬件完成信号源 | 已实现 | 目标为设备公共区 `0x080/0x081`，`RUN` 前由 `QWR` 写入；`QueenDsaRegIf` 组合给出目标，设备在 `start` 当拍采样并随 completion 回传，Queen 当拍置位 event 或自增 timeline；不经过 SCHED 暂存 | 5.8 |
 | QN-F030 | 配置写转发、`RUN` 提交与配置流控 | 已实现 | `QueenDsaAdapter` 按 lane 序并行展开为 native 命令，`QWR2` 为一条双地址写；只有写可合并 beat，`QCTRL`/`QRD` 独占 beat；流控收为设备单一 `cmd.ready`，无 `ready_start` 端口；`swTag` 透传。completion 接收与强 idle 属 QN-F012/F013/F014 | 5.5 |
 | QN-F031 | 通用 DSA 寄存器接口参考实现 | 已实现 | `queen/scala/common/QueenDsaRegIf`：4 lane 并行 beat、单 ready、写不占 resp（per-lane `wrErr` pulse）、shadow/live 双组、`RUN` 当拍 dump 与 `start` pulse、signal 目标与 trace 上下文组合输出（设备 `start` 当拍采样，本模块不锁存）、`IntrRFMS4` 语义中断（0x60 对齐）、配置/状态数量可配；无 `ERR_*` 寄存器，本地错误走中断+状态 | 5.5、接口 14 |
-| QN-F032 | SCHED 寄存器前端与同步状态软件读通路 | 已实现 | `QueenSchedCtrl` 就地实现 `0x00 FAULT_CLEAR`(WO)、`0x01 RECOVER`(WO)、`0x02 POLL_INTERVAL`(RW，复位 8)、`0x40..0x5F EVENT`、`0x60..0x67 TIMELINE`、`0x68..0x6B FAULT_*`、`0x6C IDLE`（均 RO）、`0x70..0x78` 指令队列配置与观测（`Q_BASE_*`/`Q_CAP_*` RW、`Q_WPTR_*`/`Q_RPTR_*`/`Q_OSTATE` RO，**只接受 `QWR1`**）；连续 QWR 切片一拍并行执行、QRD/SIGNAL/TRACE/POLL/ATOMIC/FLUSH 独占一拍；非法写走 per-lane `wrErr`、非法读回 `err=1/data=0`；不复用 `QueenDsaRegIf`（SCHED 无 RUN、无双组、读的是 Queen 架构状态） | 8.3.1 |
+| QN-F032 | SCHED 寄存器前端与同步状态软件读通路 | 已实现 | `QueenSchedCtrl` 就地实现 `0x00 FAULT_CLEAR`(WO)、`0x01 RECOVER`(WO)、`0x40..0x5F EVENT`、`0x60..0x67 TIMELINE`、`0x68..0x6B FAULT_*`（均 RO）、`0x70..0x78` 指令队列配置与观测（`Q_BASE_*`/`Q_CAP_*` RW、`Q_WPTR_*`/`Q_RPTR_*`/`Q_OSTATE` RO，**只接受 `QWR1`**）、`0x80 + s` 来源越权掩码 `SRC_ALLOW[s]`（RW、复位全 1、**只接受 `QWR1`**，QN-F038）；连续 QWR 切片一拍并行执行、QRD/SIGNAL/TRACE/FLUSH 独占一拍；非法写走 per-lane `wrErr`、非法读回 `err=1/data=0`；不复用 `QueenDsaRegIf`（SCHED 无 RUN、无双组、读的是 Queen 架构状态）。`0x02 POLL_INTERVAL`/`0x03 POLL_TIMEOUT` 已删除（改到队列侧窗口 8.3.2），`POLL_EQ`/`ATOMIC_RMW` 不再由 SCHED 执行 | 8.3.1 |
 | QN-F033 | `FLUSH` 指令 | 已实现 | `QCTRL cmd=4'b1010`，endpoint 固定 SCHED，aux/flag 为 0；与写 `0x01 RECOVER`、CPU `flushReq` 端口共用同一条恢复流程 | 5.9 |
 | QN-F034 | `TRACE_TAG` 派发口记录出口 | 已实现 | `TRACE_TAG` 由端点控制器/`QueenSchedCtrl` 在派发口消费（本已如此），消费当拍从 `gemmTrace`/`dmaTrace`/`schedTrace` 吐出 `QueenTraceRecord{swTag=rs1, hwTag=0}`；三端口独立无 ready、可同拍各一条；指令不下发设备。记录流下游协议与格式仍 TBD | 接口 6.2 |
 | QN-F035 | VPU completion 接入 | 已实现 | `vpuCompletion` 输入与 GEMM/DMA 同权：`hwSignal` 进 `QueenSyncState`（Vec(3) 同拍按位或/计数相加）、`error/code` 进 fault（kind=0、endpoint=2）；flush 期间丢弃并计入静默窗扰动。无 VPU 命令口/`deviceIdle`/flush 握手，VPU 排空由设备侧保证 | 接口 6.1、5.4 |
+| QN-F036 | 事件区 APB4 从口（只开放置位） | 已实现 | `QueenEventSlave` 接顶层 `eventApb`（APB4，地址宽 32、数据宽 32、`useSlaveError = true`）：只解码 `0x40..0x5F`，`PWDATA` 按位写 1 置位、`PSTRB` 未覆盖字节按 0 处理，`PREADY` 恒 1；读访问与窗口外写访问无副作用并回 `PSLVERR`；远端源只能置位、不能清除，与软件清零同拍逐位置位优先，与硬件/软件置位同拍按位或；flush 仍清零。本地 `QRD` 读通路不变；SoC 侧地址译码与互联接入由集成方完成 | 5.8、接口 7 |
+| QN-F037 | 端点同步执行点与队列侧 Queen 内部寄存器窗口 | 已实现 | `QueenEndpointSync`（GEMM/DMA 各一个）接在队列读侧与 `QueenEndpointCtrl` 之间：消费本队列的 `POLL_EQ`/`ATOMIC_RMW`/`SIGNAL_EVENT`/`SIGNAL_TIMELINE`，其余命令原样转发；`POLL_EQ` 只钉本队列队头。它同时拦截 `0x300..0x3FF` 的 `QWR1`/`QRD`——**不转发给设备**，由 Queen 自己的寄存器从口应答（8.3.2）；设备侧不需要改寄存器排布，但不得占用该地址段 | 5.7、8.3.2 |
+| QN-F038 | 多来源越权检测 | 已实现 | `QueenConfig.numSources`（默认 1）决定来源个数，`QueenIssue.source`（`sourceWidth = max(1, log2Ceil(numSources))` bit）随每条指令给出发起方；SCHED `0x80 + s SRC_ALLOW[s]`（RW、复位全 1、只接受 `QWR1`）bit0 允许 GEMM、bit1 允许 DMA，SCHED 恒允许。越权在**前端 accept 时**判定：来源掩码未覆盖该端点、来源编号 `>= numSources`、或该端点 `Q_CAP_* = 0` 三者之一即越权。**越权 lane 照常 `fire` 但不入队、不动 openGroup**，报 fault kind=5/code 2（endpoint = 被拒端点）；被丢弃的 `QRD` 按 `dummy` 分配，立即回 `0xdeadbeef` 退休且不报 `rdError`。`cfgErr` 仍是「不准入 + kind=5/code 1」，不重复报越权 | 5.1、5.2、8.3.1 |
 
 ### 3.3 性能清单
 
@@ -214,17 +222,19 @@ Scalar Core decoder
 | GEMM/DMA 内存指令队列（`QueenCmdQueueMem`） | 每端点一个：把整包打包成定长 64 字节队列项经 AXI4 写入内存；边界提交（在途写表记「该笔是否 `RUN`/`QRD` 边界」，B 响应返回后才推进已提交写指针）；读侧一次一项（`beats = ceil(64 / (memDataBits/8))` 拍），在途读深度 1；基址/容量检查与 `cfgErr`；flush 清指针、丢弃未发出项、吞掉迟到响应 | 写与取指共用固定 ID `queueAxiId`；出口仍接端点控制器的整包 `Decoupled`；`admit`/`idle`/`busErr`/`cfgErr`/`wptr`/`rptr`/`wrOutstanding`/`empty` 回送 decoder 与 `QueenSchedCtrl` |
 | SCHED 暂存 | 1 级整包暂存，无游标、无等待，不写内存 | 同上 |
 | 内存仲裁（`QueenMemArbiter`） | 已实现：三主口（`QueenMemMaster`、GEMM 队列、DMA 队列）到顶层一个 `memAxi` 的两级仲裁——poll/atomic 严格优先，两条队列之间 AW/AR 各自轮询；用发出序 FIFO 保证 `W` 跟随 `AW` 顺序，并按「队列 ID 走发出序 FIFO、其余 ID 整段交 `QueenMemMaster`」路由 B/R 响应 | 队列命令登记不下（响应路由 FIFO 满）时不出 `AW`/`AR` |
-| 端点控制器（`QueenEndpointCtrl`） | 已实现，GEMM/DMA 各一个：整包寄存 + lane 游标，按 lane 序消费 `FENCE/WAIT_*/TRACE_TAG`，把队头连续 QWR/QRD/RUN 切片转发给 adapter | 接在端点出口与 adapter 之间；`FENCE` 取 `adapter.idle`，`WAIT_*` 取同步资源视图 |
-| SCHED 控制器（`QueenSchedCtrl`） | 已实现：连续 QWR 切片一拍并行执行、其余命令各独占一拍；就地实现 SCHED 寄存器映射（8.3.1），输出 `QueenSyncWrite`、读响应、`wrErr`、`faultClear`、`flushTrig`，并执行 `POLL_EQ`（阻塞派发点）与 `ATOMIC_RMW`（发出即放行） | 接在 SCHED 暂存出口；读响应送 `QueenQrdTracker` 的 SCHED 来源 FIFO；内存请求送 `QueenMemMaster`；`0x70..0x78` 队列寄存器读写送 decoder |
+| 端点同步执行点（`QueenEndpointSync`） | 已实现，GEMM/DMA 各一个：接在队列读侧与端点控制器之间，消费本队列的 `POLL_EQ`（poll 状态机 + 超时中止）、`ATOMIC_RMW`（发出即放行）、`SIGNAL_EVENT`/`SIGNAL_TIMELINE`（转成一次 `QueenSyncWrite`），并拦截 `0x300..0x3FF` 窗口地址的 `QWR1`/`QRD`（由 Queen 自己应答，不转发设备）；其余命令原样转发 | 队列读侧出口 → 端点控制器入口；内存请求经 `RRArbiter` 进 `QueenMemMaster`，`rdData`/`err` 按 `pollOwner` 路由回本执行点；读响应接 `QueenQrdTracker` 对应端点的响应 FIFO；窗口写错误走本端点的 `wrErr` |
+| 端点控制器（`QueenEndpointCtrl`） | 已实现，GEMM/DMA 各一个：整包寄存 + lane 游标，按 lane 序消费 `FENCE/WAIT_*/TRACE_TAG`，把队头连续 QWR/QRD/RUN 切片转发给 adapter | 接在端点同步执行点出口与 adapter 之间；`FENCE` 取 `adapter.idle`，`WAIT_*` 取同步资源视图 |
+| SCHED 控制器（`QueenSchedCtrl`） | 已实现：连续 QWR 切片一拍并行执行、其余命令各独占一拍；就地实现 SCHED 寄存器映射（8.3.1），输出 `QueenSyncWrite`、读响应、`wrErr`、`faultClear`、`flushTrig`，并执行 `SIGNAL_EVENT`/`SIGNAL_TIMELINE`（`POLL_EQ`/`ATOMIC_RMW` 已迁到端点同步执行点） | 接在 SCHED 暂存出口；读响应送 `QueenQrdTracker` 的 SCHED 来源 FIFO；`0x70..0x78` 队列寄存器读写送 decoder |
 | QRD 在途表（`QueenQrdTracker`） | 已实现：前端 accept 时按 lane 序多推入口，`qrdDepth` 个 entry `{pc, rdIndex, source, dummy}`；GEMM/DMA/SCHED 各一个响应 FIFO；按程序序驱动 `asyncRd` 并内部出队；flush 期间全部 entry 回 `0xdeadbeef` | 准入余量回送 decoder；`resp.ready` 恒 1；同端点响应保序是设备义务 |
 | 派发 adapter（`QueenDsaAdapter`） | 每端点一个：整包寄存 + beat 起点游标，按 `nativeWidth` 并行展开；写合并、`QCTRL`/`QRD` 独占 | 接在端点控制器之后；流控由设备单一 `cmd.ready` 表达 |
 | 通用 DSA 寄存器接口（`QueenDsaRegIf`） | 设备侧参考实现：shadow/live、RO 状态、中断四寄存器、公共契约区、`start` pulse 与 signal/trace 上下文组合输出 | 位于 `queen/scala/common`，由 DSA 例化；不锁存在途上下文，不含 completion 生成与执行逻辑 |
-| 同步状态（`QueenSyncState`） | 已实现：32 event group × 32 bit、8 timeline × 32 bit，硬件完成源 + 软件 SIGNAL 两个更新源，外露只读视图与回退报告 | 硬件源同拍三端点按位或/计数相加；软件源逐位置位优先；VPU 查询未实现 |
+| 同步状态（`QueenSyncState`） | 已实现：32 event group × 32 bit、8 timeline × 32 bit，硬件完成源 + 三路软件 SIGNAL（GEMM/DMA/SCHED）+ 事件区远端置位共五个更新源，外露只读视图与回退/赋值冲突报告 | 硬件源同拍三端点按位或/计数相加；三路软件源同拍按位或/按次累加、逐位置位优先；远端源只置位；VPU 查询未实现 |
+| 事件区从口（`QueenEventSlave`） | 已实现：APB4 从口，只解码事件区 `0x40..0x5F`，按写 1 置位给出 `Valid{group, mask}` | 供 SoC 内其它主机发布事件；读访问与窗口外写访问回 `PSLVERR` 且无副作用；接入 `QueenSyncState` 的第三个置位源 |
 | GEMM 设备前端 | 目标契约：`QueenNativeCmd`→WorkerBee 命令映射、上下文采样、completion 与 `deviceIdle` 生成 | 设备侧工作，未实现 |
 | DMA 设备前端 | 目标契约：寄存器写 + `RUN` 组装 `FbCmd`、上下文采样、`FbDone`→completion | 设备侧工作，未实现 |
 | 内存主接口（`QueenMemMaster`） | 已实现：AXI4 主口，`memInflightDepth` 笔在途（每槽同时最多一笔总线事务）；读与内部读-改-写固定 ID 0、原子事务唯一 ID=槽号+1；响应按 ID 归槽、按请求序退休；READ 结果送 `POLL_EQ` 比较器，ATOMIC 只看 error；`r.ready`/`b.ready` 恒 1 | AXI 只需满足「同 ID 按序、异 ID 可乱序」；flush 期间停发命令、未发出条目直接退休并抑制输出；作为 `QueenMemArbiter` 的最高优先级主口 |
 | flush 控制器（`QueenFlushCtrl`） | 已实现：三触发源汇聚，两侧四相 req/ack；先设备握手、再等全排空、再静默 `flushQuietCycles` 拍无扰动、然后清架构状态、最后回 CPU ack；`flushReq` 有效期间全程停在 flush 态 | 向 decoder/两端点控制器/两 adapter/SCHED 控制器/QRD 表/内存主接口/两条内存队列广播 `flushing` 电平与 `start`/`clearState` pulse |
-| 顶层 `QueenTop` | 已实现：例化 `QueenDsaDecoder`（内含两条 `QueenCmdQueueMem`）、两个 `QueenEndpointCtrl`、两个 `QueenDsaAdapter`、`QueenSchedCtrl`、`QueenSyncState`、`QueenQrdTracker`、`QueenMemMaster`、`QueenMemArbiter` 与 `QueenFlushCtrl`，外露 CPU 侧 `inst/regRead/trap/asyncRd/flushReq/flushAck`、两端点 native beat 与读响应、两端点 completion/wrErr/deviceIdle/flushReq/flushAck、AXI4 主口 `memAxi` 与 `idle/events/timelines/fault*/irq` 输出 | 配置、完成、同步、读回与恢复通路的集成边界；SCHED 暂存出口已内部消费不再外露；trace 管理尚未接入 |
+| 顶层 `QueenTop` | 已实现：例化 `QueenDsaDecoder`（内含两条 `QueenCmdQueueMem`）、两个 `QueenEndpointSync`、两个 `QueenEndpointCtrl`、两个 `QueenDsaAdapter`、`QueenSchedCtrl`、`QueenSyncState`、`QueenEventSlave`、`QueenQrdTracker`、`QueenMemMaster`、`QueenMemArbiter` 与 `QueenFlushCtrl`，外露 CPU 侧 `inst/regRead/trap/asyncRd/flushReq/flushAck`、两端点 native beat 与读响应、两端点 completion/wrErr/deviceIdle/flushReq/flushAck、AXI4 主口 `memAxi`、APB4 从口 `eventApb` 与 `idle/events/timelines/fault*/irq` 输出 | 配置、完成、同步、读回与恢复通路的集成边界；SCHED 暂存出口已内部消费不再外露；trace 管理尚未接入 |
 
 `QueenTop` 是当前的发射目标（`QueenElaborate` → `src/queen/verilog`）。遗留 V1 簇（`Queen`、`QueenInterface`、`QueenISAEnum`、被整体注释且引用不存在 `WbConfig` 的 `WorkerBeeQueenAdapter`）已删除，`QueenCpuInterface.scala` 保留 V2 的 `QueenIssue/QueenTrap/QueenTrapCause/QueenAsyncRd`（`QueenRetire` 已删除）。
 
@@ -237,9 +247,9 @@ Scalar Core decoder
 1. `pending(i)` 每周期取 `io.inst(i).fire`，`pendingInst(i)` 在 fire 时锁存指令字。因此一包的有效 lane 恰好是本拍 fire 的 lane，位置不变。
 2. `batch(i)` 为组合 `Wire`：`valid` 取 `pending(i)`，`inst` 取锁存值，`rs1/rs2` 取本拍 `io.rs1/rs2(i)` 且仅在 `pending(i)` 为真时有效，否则填 0。
 3. 同一 4-lane 包按端点掩码后分别交给 GEMM/DMA 各自的内存队列，各写成一个 64 字节队列项；SCHED lane 另写一份到 1 级片上暂存。未命中的 lane 在写入与出口都掩码为 `valid=0`、payload 填 0。
-4. GEMM/DMA 队列项经 `QueenMemArbiter` 写进系统内存（固定 ID `queueAxiId`）；`RUN`/`QRD` 边界项的 B 响应返回后已提交写指针才推进，读侧据此取项并在 `presenting` 态把整包交给 `QueenEndpointCtrl`；`io.scheduler` 直连暂存出口交给 `QueenSchedCtrl`。
+4. GEMM/DMA 队列项经 `QueenMemArbiter` 写进系统内存（固定 ID `queueAxiId`）；`RUN`/`QRD` 边界项的 B 响应返回后已提交写指针才推进，读侧据此取项并在 `presenting` 态把整包交给 `QueenEndpointSync`；`io.scheduler` 直连暂存出口交给 `QueenSchedCtrl`。
 
-目标拓扑在队列之后增加端点执行层：GEMM/DMA 各有一个 adapter 把配置写与 `RUN` 转发到设备，SCHED 侧是同步资源与内存主接口。这些部件的输入是队列条目，输出不回写前端；唯一的反向通路是 completion、fault 与读写响应。
+队列之后是端点执行层：GEMM/DMA 各有一个 `QueenEndpointSync`（消费本队列的 poll/atomic/signal 并拦截 Queen 内部窗口）、一个 `QueenEndpointCtrl` 与一个 adapter，把配置写与 `RUN` 转发到设备；SCHED 侧是同步资源与寄存器前端。这些部件的输入是队列条目，输出不回写前端；唯一的反向通路是 completion、fault 与读写响应。
 
 ### 4.3 内部资源组织
 
@@ -253,11 +263,12 @@ Scalar Core decoder
 | 每端点 openGroup 标志 | 已实现，1 bit × 2（GEMM/DMA） | `QWR` 置位、`RUN` 清零，按 lane 序折叠，用于空组 `RUN` 检查 |
 | 设备 `cmd.ready` | 单一流控入口，按 beat 内容分类 | 纯写恒 1；`RUN` beat 由设备 credit 与命令队列决定，归还点由设备自定；`QRD` beat 由设备读处理能力决定（Queen 侧 `resp.ready` 恒 1） |
 | adapter beat 状态 | 已实现，每端点 1 个整包寄存 + `base` 起点游标（`log2Ceil(lanes+1)` bit） | beat 长度与掩码为组合逻辑；整包发完后才接受下一包 |
-| event/timeline | 已实现（`QueenSyncState`），32 组 × 32 bit event、8 × 32 bit timeline | 硬件完成源置位/自增；软件 signal 落地后由同一模块修改，各端点只读查询 |
+| event/timeline | 已实现（`QueenSyncState`），32 组 × 32 bit event、8 × 32 bit timeline | 硬件完成源置位/自增；软件 signal 落地后由同一模块修改；事件区总线从口（`QueenEventSlave`）按写 1 置位；各端点只读查询 |
 | 设备 completion 上下文 | 不在 Queen 侧存储：`swTag/hwSignal` 由设备采样并随 completion 回传，`hwTag` 由设备自填 | Queen 当拍消费 `hwSignal`/`error`，`swTag/hwTag` 暂不消费 |
 | 端点控制器包状态 | 已实现，每端点 1 个整包寄存 + `base` lane 游标 | 控制命令条件为组合判定；转发切片按原序压缩到 lane 0 起 |
+| 端点同步执行点状态 | 已实现，每端点 1 套：`pollBusy/pollWait/pollTimer/pollAddr/pollExp/timeoutCnt` 与本队列的 `POLL_INTERVAL`/`POLL_TIMEOUT` 寄存器 | 两端点互不影响；`POLL_INTERVAL`/`POLL_TIMEOUT` 不随 flush 复位；窗口地址的 `QRD` 应答受「设备侧 QRD 全部应答」的计数门控 |
 | SCHED 控制器包状态 | 已实现，1 个整包寄存 + `base` lane 游标 | 连续 QWR 切片一拍并行执行；QRD/SIGNAL/TRACE 各独占一拍 |
-| fault 记录 | 已实现，`{valid, kind(faultKindWidth，默认 3 bit), endpoint(2 bit), code}` 各一份，只保留最新一条 | 十三源固定优先级；软件写 SCHED `0x00` 清 valid，新错误优先于清除 |
+| fault 记录 | 已实现，`{valid, kind(faultKindWidth，默认 3 bit), endpoint(2 bit), code}` 各一份，只保留最新一条 | 十五源固定优先级；软件写 SCHED `0x00` 清 valid，新错误优先于清除 |
 
 ## 5. 功能行为规范
 
@@ -274,7 +285,8 @@ Scalar Core decoder
 
 `inst.ready` 按 lane 的目标资源预约生成：本拍被接受的 lane，其次拍条目必然能写入，且不破坏“每个资源每周期最多写入一个槽”。规则如下：
 
-- GEMM/DMA lane（`2'b00`/`2'b01`）：各看自己内存队列的 `admit`。`admit = flushing || (enabled && (待发项数 + 本拍入队 + 1) <= 3 && (出队后占用 + 本拍入队 + 1) <= Q_CAP)`，其中 `enabled = !cfgErr && Q_CAP =/= 0`。上游 accept 到入队有一拍延迟，故准入要同时为「本拍入队」与「下拍入队」留位；本拍出队释放的槽在同拍即可被预约。两端点容量与内存区不共享。`Q_CAP_* = 0`（复位值）时该队列**不准入**，CPU 一直等 `ready`。
+- GEMM/DMA lane（`2'b00`/`2'b01`）：各看自己内存队列的 `admit`。`admit = flushing || (enabled && (待发项数 + 本拍入队 + 1) <= 3 && (出队后占用 + 本拍入队 + 1) <= Q_CAP)`，其中 `enabled = !cfgErr && Q_CAP =/= 0`。上游 accept 到入队有一拍延迟，故准入要同时为「本拍入队」与「下拍入队」留位；本拍出队释放的槽在同拍即可被预约。两端点容量与内存区不共享。`Q_CAP_* = 0`（复位值）时该队列 `admit` 恒 0，但该端点指令不再让 CPU 一直等 `ready`——它按**来源越权**处理：lane 照常 fire 但被丢弃，并报 fault kind=5/code 2（QN-F038）。
+- 越权 lane（来源掩码未覆盖该端点、来源编号 `>= numSources`、或该端点 `Q_CAP_* = 0`）：**不看 `admit`/`resourceReady`**，只受 `blocked`（同包更早的非法 lane）与在途读表余量约束；fire 后不入队、不动 openGroup。
 - SCHED lane（`2'b11`）：1 级暂存在本拍入队/出队后占用为 0 时才接受。准入提前一拍，因此连续 SCHED 命令按 1 条/2 周期接受。
 - VPU lane（`2'b10`）：`ready` 恒 0。Queen 不接收 VPU 指令，该编码由 Scalar Core decoder 在进入 Queen 前分流。
 - QRD lane（`funct3=3'b010`，任意 endpoint）：在上述资源判定之外再叠加在途读表准入 `qrdUsed + 本拍已接受 QRD 数（含本 lane） <= qrdDepth`。计数按 lane 序折叠，故同拍多条 QRD 只有前 `qrdDepth - qrdUsed` 条能 fire。**分配点在 accept 而非派发**，否则排在 WAIT 后面的读会被后发的读超车。读表满只挡住 QRD lane，同包的写/控制 lane 仍可 fire。
@@ -308,13 +320,15 @@ lane 位置是程序序信息：同一包内编号小的 lane 在程序序上更
 
 GEMM 与 DMA 各持私有队列，因此一个消费者停在队头等待（例如 DMA 队头的 `WAIT_*`）只钉住自己的队列，另一侧照常出队；代价是容量不共享，单端点突发最多只能用满自己的 `Q_CAP_*` 项。SCHED 是纯片上暂存，不写内存、不执行条件等待；`FENCE`/`WAIT_EVENT`/`WAIT_TIMELINE` 的 `endpoint=SCHED` 为非法编码（`queenISA` 7.2、8、9），跨设备顺序在消费者队列一侧表达。
 
+**越权 lane 不进队列**：来源越权（QN-F038）在前端 accept 时判定，命中 lane 虽 fire 但不进 `pending`，因而不占队列项、不进 SCHED 暂存、也不开/关 openGroup；被丢弃的 `QRD` 按 `dummy` 分配，在途表立即回 `0xdeadbeef` 退休且不报 `rdError`。
+
 ### 5.3 合法性与退休
 
 | 契约项 | QN-F006 | QN-F007 |
 |---|---|---|
 | 前置条件 | 已实现的前端接收路径 | 已实现的前端接收路径与 QRD 在途表 |
 | 输入与触发 | 本拍各 lane 的 `inst`（组合判定，先于 fire） | `inst.fire` |
-| 处理语义 | 前端在退休前检查 opcode、funct3、cmd、保留位、`QWR2.regBase=63`、endpoint 约束（含 `endpoint=2'b10` 误路由、`SIGNAL_*`/`POLL_EQ`/`ATOMIC_RMW`/`FLUSH` 必须指向 SCHED、`FENCE`/`WAIT_*` 不得指向 SCHED、`RUN` 必须指向 GEMM/DMA 且配置组非空）、`RUN` 的 `aux` 必须为 0、除 `SIGNAL_EVENT` 外全部 `QCTRL` 的 `inst[25]` 必须为 0；同周期多条非法时只报程序序最早的一条，其后 lane 不得 fire | fire 时按目标资源容量预留空间（内存队列在途写槽与 `Q_CAP_*` 余量/SCHED 暂存/在途读表），次拍操作数不可暂停。**只有 QRD 是异步返回**：`QWR1/QWR2/QCTRL` 在 fire 即满足 CPU 侧退休条件，Queen 不为它们设 entry 或退休端口；`QRD` 的结果由 `asyncRd` 表达，无退休通告端口 |
+| 处理语义 | 前端在退休前检查 opcode、funct3、cmd、保留位、`QWR2.regBase=63`、endpoint 约束（含 `endpoint=2'b10` 误路由、`POLL_EQ`/`ATOMIC_RMW` 只能是 GEMM/DMA、`SIGNAL_*` 三端点均可、`FLUSH` 只能指向 SCHED、`FENCE`/`WAIT_*` 不得指向 SCHED、`RUN` 必须指向 GEMM/DMA 且配置组非空）、`RUN` 的 `aux` 必须为 0、除 `SIGNAL_EVENT` 外全部 `QCTRL` 的 `inst[25]` 必须为 0；同周期多条非法时只报程序序最早的一条，其后 lane 不得 fire | fire 时按目标资源容量预留空间（内存队列在途写槽与 `Q_CAP_*` 余量/SCHED 暂存/在途读表），次拍操作数不可暂停。**只有 QRD 是异步返回**：`QWR1/QWR2/QCTRL` 在 fire 即满足 CPU 侧退休条件，Queen 不为它们设 entry 或退休端口；`QRD` 的结果由 `asyncRd` 表达，无退休通告端口 |
 | 输出与完成 | 单周期 `trap`（`pc`/`inst`/`cause`），无 ready | 非 QRD 无输出（退休点就是 `inst.fire`）；QRD 只走 `asyncRd`（每周期至多一条），无退休通告 |
 | 边界情形 | 后端才能判定的错误不得走 trap，必须走异步 fault 或 QRD 错误响应 | 已接受指令不得由普通流水线 flush 撤销；后端异步错误不得回溯撤销已退休的 QWR/QCTRL |
 | 异常关联 | 10.1 | 10.1、10.2 |
@@ -326,7 +340,7 @@ GEMM 与 DMA 各持私有队列，因此一个消费者停在队头等待（例�
 | 1 | opcode 不是 `custom-0`（`0x0b`） |
 | 2 | funct3 保留（`3'b100`..`3'b111`） |
 | 3 | `QCTRL.cmd` 保留（7 或 11..15；10 是合法的 `FLUSH`） |
-| 4 | endpoint 约束违规：`endpoint=2'b10`（VPU）的任何指令；`FENCE`/`RUN` 不是 GEMM/DMA；`WAIT_*` 指向 SCHED；`SIGNAL_*`/`POLL_EQ`/`ATOMIC_RMW`/`FLUSH` 不是 SCHED |
+| 4 | endpoint 约束违规：`endpoint=2'b10`（VPU）的任何指令；`FENCE`/`RUN`/`POLL_EQ`/`ATOMIC_RMW` 不是 GEMM/DMA；`WAIT_*` 指向 SCHED；`FLUSH` 不是 SCHED |
 | 5 | 保留字段非 0：`QWR2.inst[10:7]`、`QWR1.inst[11:7]`、`QRD.inst[19:15]`，或该 cmd 要求为 0 的 `aux` 位 |
 | 6 | `QWR2.regBase=63` |
 | 7 | `inst[25]=1` 但该 cmd 不是 `SIGNAL_EVENT`（V2 已删除 notify，该位为保留） |
@@ -390,7 +404,9 @@ beat 切分：一个 beat 是包内 lane 的连续切片，长度不超过 `nati
 
 `QueenEndpointCtrl` 的已实现行为：整包寄存 + lane 游标，窗口内首条有效 lane 是 `FENCE/WAIT_*/TRACE_TAG` 时独占一拍消费（条件满足才前进），否则把停在它之前的连续 QWR/RUN 切片转发给 adapter；全无效切片不占 fire 直接跳过。转发切片按原序压缩到 lane 0 起，相对顺序不变。`FENCE` 的条件取 `adapter.idle`（已含设备强 idle），`WAIT_*` 取 `QueenSyncState` 的只读视图。控制命令的 funct3 必须为 `3'b011`——`QRD` 的地址位会落在 cmd 字段上，只看 cmd 会把读命令误判为 `WAIT`。其它编码到达本级停等并触发仿真断言。
 
-`QueenSchedCtrl` 的已实现行为：队头连续的 `QWR1/QWR2` 切片一拍并行执行（同拍多 lane 写 `POLL_INTERVAL` 以 lane 序最后一条为准），其余命令独占一拍；`SIGNAL_EVENT/SIGNAL_TIMELINE` 转成一次 `QueenSyncWrite`，`TRACE_TAG` 消费为 no-op，`QRD` 就地回读架构状态，`POLL_EQ` 阻塞派发点直到读值相等，`ATOMIC_RMW` 发出即放行，`FLUSH` 触发恢复流程（5.9）。
+`QueenSchedCtrl` 的已实现行为：队头连续的 `QWR1/QWR2` 切片一拍并行执行，其余命令独占一拍；`SIGNAL_EVENT/SIGNAL_TIMELINE` 转成一次 `QueenSyncWrite`，`TRACE_TAG` 消费为 no-op，`QRD` 就地回读架构状态，`FLUSH` 触发恢复流程（5.9）。`POLL_EQ`/`ATOMIC_RMW` 不再进 SCHED。
+
+`QueenEndpointSync` 的已实现行为（GEMM/DMA 各一个，接在队列读侧与 `QueenEndpointCtrl` 之间）：按本队列 lane 序消费 `POLL_EQ`/`ATOMIC_RMW`/`SIGNAL_EVENT`/`SIGNAL_TIMELINE`，其余 lane 原样转发给 `QueenEndpointCtrl`（后者仍只接受 `FENCE/WAIT_*/TRACE_TAG` 与 QWR/QRD/RUN 切片）。`POLL_EQ` 在本执行点内完成比较与重读，只钉住本队列队头；`ATOMIC_RMW` 只要 `QueenMemMaster` 有空槽就发出并立刻放行；`SIGNAL_*` 消费当拍给出 `QueenSyncWrite`。地址落在 `0x300..0x3FF` 的 `QWR1`/`QRD` 在本级被拦截、不转发给设备（8.3.2）。
 
 ### 5.7 QCTRL 命令
 
@@ -398,21 +414,21 @@ beat 切分：一个 beat 是包内 lane 的连续切片，长度不超过 `nati
 
 | 契约项 | QN-F015 `FENCE` | QN-F016 `WAIT_EVENT` | QN-F017 `WAIT_TIMELINE` | QN-F018 `SIGNAL_TIMELINE` |
 |---|---|---|---|---|
-| 前置条件 | 已入对应队列 | 同左 | 同左 | 已入 SCHED 暂存 |
-| 输入与触发 | 队头执行 | 队头执行 | 队头执行 | SCHED 执行 |
+| 前置条件 | 已入对应队列 | 同左 | 同左 | 已入 endpoint 指定队列（GEMM/DMA/SCHED） |
+| 输入与触发 | 队头执行 | 队头执行 | 队头执行 | 该端点的执行点执行 |
 | 处理语义 | GEMM/DMA：等本设备强 idle；`endpoint=SCHED`/`VPU` 为非法编码 | 条件 `(event[aux] & rs1) == rs1`；只查询不消费 | 条件 `(int32_t)(completed[aux[2:0]] - rs1) >= 0` | `rs1` 编码为 `x0` 时自增，否则写入 `GPR[rs1]`；显式值不得回退 |
 | 输出与完成 | 条件满足即消费该 lane，放行其后命令；不产生 CPU 可见事件 | 同左 | 同左 | 更新 timeline；不产生 CPU 可见事件 |
-| 边界情形 | `endpoint=SCHED`/`VPU` 为非法；跨设备顺序改在消费者队列一侧用 wait 表达 | `endpoint=SCHED` 为非法；条件未满足时其后 lane 一律不越过 | `endpoint=SCHED` 为非法；单个 context 内在途距离必须小于 `2^31`；回绕后仍按 signed 距离判定 | 普通命令不得清零 timeline |
-| 异常关联 | 10.1 | 10.1 | 10.1 | 显式回退抑制更新并报异步 fault（kind=2，code=timeline ID）——执行期才发现，指令已退休 |
+| 边界情形 | `endpoint=SCHED`/`VPU` 为非法；跨设备顺序改在消费者队列一侧用 wait 表达 | `endpoint=SCHED` 为非法；条件未满足时其后 lane 一律不越过 | `endpoint=SCHED` 为非法；单个 context 内在途距离必须小于 `2^31`；回绕后仍按 signed 距离判定 | 普通命令不得清零 timeline；同拍两路以上显式赋值同一条 timeline 时不静默取一条，整次赋值抑制 |
+| 异常关联 | 10.1 | 10.1 | 10.1 | 显式回退、或同拍多路显式赋值冲突，抑制该次赋值并报异步 fault（kind=2，endpoint=SCHED，code=timeline ID）——执行期才发现，指令已退休；同拍硬件自增照常累加 |
 
 | 契约项 | QN-F019 `SIGNAL_EVENT` | QN-F020 `TRACE_TAG` | QN-F021 `POLL_EQ` | QN-F022 `ATOMIC_RMW` |
 |---|---|---|---|---|
-| 前置条件 | 已入 SCHED 暂存 | 已入 endpoint 指定队列 | 已入 SCHED 暂存；地址 4-byte 对齐 | 同左 |
-| 输入与触发 | SCHED 执行 | 在 endpoint 实际派发点执行 | SCHED 执行，间隔由配置寄存器给出（复位默认 8 周期） | SCHED 执行 |
+| 前置条件 | 已入 endpoint 指定队列（GEMM/DMA/SCHED） | 已入 endpoint 指定队列 | 已入 GEMM/DMA 队列；地址 4-byte 对齐 | 同左 |
+| 输入与触发 | 该端点的执行点执行 | 在 endpoint 实际派发点执行 | 本队列执行点执行，间隔由本队列窗口 `0x300+0x10q` 给出（复位默认 8 周期） | 本队列执行点执行 |
 | 处理语义 | `inst[25]=1` 置位，`=0` 清除，作用于 `aux[4:0]` 组与 `rs1` mask | 记录 `rs1` 作为 tracing tag | 发起 32-bit 读，与 `rs2` 比较，相等即完成，否则按间隔重试 | `aux[1:0]` 为 ADD/CLR/SET/SWAP；通过平台原子事务实现 |
 | 输出与完成 | 更新 event；不产生 CPU 可见事件 | 在派发口消费当拍吐出 `QueenTraceRecord{swTag=rs1, hwTag=0}`；下游记录流未定 | 比较成功时消费该命令并放行后续；**不产生 CPU 可见完成通知** | 发出即消费该命令；V2 不返回旧值，不产生 CPU 可见完成通知 |
-| 边界情形 | 与硬件置位同拍冲突时逐位置位优先 | `endpoint=SCHED` 由 SCHED 控制器消费 | 阻塞 SCHED 派发点，期间不执行其它命令；失配后等满 `POLL_INTERVAL` 才重读；`POLL_TIMEOUT`（`0x03`，复位 0=禁用）到期则中止本命令并放行派发点，但在途 READ 未回时不得提前放行 | 最多 `memInflightDepth` 笔在途；不支持一致原子的区间只能用于 non-cacheable 独占地址 |
-| 异常关联 | 10.1 | 10.1 | 未对齐不发请求，报 kind=3/code=1；总线错误 kind=3/code=0；超时 kind=3/code=2，是否 flush 由软件决定 | 同左（无超时） |
+| 边界情形 | 与硬件置位同拍冲突时逐位置位优先 | `endpoint=SCHED` 由 SCHED 控制器消费 | **只阻塞本队列队头**，另一条队列与 SCHED 通路照常执行；失配后等满 `POLL_INTERVAL` 才重读；`POLL_TIMEOUT`（`0x301+0x10q`，复位 0=禁用）到期则中止本命令并放行本队列，但在途 READ 未回时不得提前放行 | 最多 `memInflightDepth` 笔在途（两条队列共用）；不支持一致原子的区间只能用于 non-cacheable 独占地址 |
+| 异常关联 | 10.1 | 10.1 | 未对齐不发请求，报 kind=3/code=1；总线错误 kind=3/code=0；超时 kind=3/code=2，**endpoint 为发起该命令的端点**；是否 flush 由软件决定 | 同左（无超时） |
 
 `QCTRL FLUSH`（cmd=10，endpoint 固定 SCHED，aux/flag 为 0）与写 SCHED `0x01 RECOVER`、CPU `flushReq` 端口共用同一条恢复流程，见 5.9。
 
@@ -420,29 +436,29 @@ beat 切分：一个 beat 是包内 lane 的连续切片，长度不超过 `nati
 
 ### 5.8 同步资源与 fault
 
-| 契约项 | QN-F023 | QN-F025 | QN-F029 |
-|---|---|---|---|
-| 前置条件 | 复位完成 | 复位完成 | 设备在 `start` 当拍采样 `HW_SIGNAL_TARGET/MASK`，并随该次工作的 completion 回传 |
-| 输入与触发 | 硬件源：GEMM/DMA/VPU 三端点 completion 的 `hwSignal`；软件源：`QueenSchedCtrl` 每拍一条 `QueenSyncWrite`；GEMM/DMA 控制器内部查询，VPU 通过 `vpuSyncQuery` 查询（未实现） | 设备 completion 的 `error/code`（含 VPU）、设备与 SCHED `wrErr`、polling/atomic 内存错误、QRD 读错误、timeline 显式回退、两条指令队列的访存总线错误与配置非法 | Queen 直接接收该 RUN 的 completion（不经 adapter）及其回传目标 |
-| 处理语义 | 32 组 32-bit event、8 个 32-bit timeline；查询只读；更新在时钟沿提交，下一周期各端可见。event：`(cur & ~swClr) | hwSet | swSet`（逐位置位优先）；timeline：软件赋值优先，否则 `cur + hwInc + swInc` | 只保留最新一条 fault 的 `{kind, endpoint, code}`，拉高 level `faultIrq`/`irq` 直到软件写 SCHED `0x00` | 按 completion 回传的采样 target 置位 event 的 group/mask，或自增 timeline；不经过 SCHED 暂存 |
-| 输出与完成 | `events/timelines` 只读视图，软件经 SCHED `QRD` 读取；`vpuSyncValue` 与查询同周期对齐（未实现） | level 中断保持到软件清除或 reset | 时钟沿提交，下一周期各端点可见 |
-| 边界情形 | signal 与 query 同周期时以提交后状态为准；软件赋值与硬件自增同拍时赋值优先（软件协议禁止混用）；显式回退抑制更新 | 同拍多源按 `completion(GEMM) > completion(DMA) > completion(VPU) > wrErr(GEMM) > wrErr(DMA) > wrErr(SCHED) > 内存错误 > QRD 读错误 > 回退 > 队列总线错误(GEMM) > 队列总线错误(DMA) > 队列配置非法(GEMM) > 队列配置非法(DMA)` 取一条；同拍新错误优先于清除；不带 pc 归因。队列 `cfgErr` 是电平，只在其**上升沿**报一次，否则软件无法清除 | 三端点同拍各一条 completion 时 event 按位或、timeline 按源数累加，三条都不丢；`enable=0` 或 `mask=0` 为空操作；旧 context 的 completion 不得更新资源 |
-| 异常关联 | 10.1 | 10.1、10.2 | 10.1、10.2 |
+| 契约项 | QN-F023 | QN-F025 | QN-F029 | QN-F036 |
+|---|---|---|---|---|
+| 前置条件 | 复位完成 | 复位完成 | 设备在 `start` 当拍采样 `HW_SIGNAL_TARGET/MASK`，并随该次工作的 completion 回传 | 事件区 APB4 从口 `eventApb` 已接入 |
+| 输入与触发 | 硬件源：GEMM/DMA/VPU 三端点 completion 的 `hwSignal`；软件源：GEMM/DMA 的 `QueenEndpointSync` 与 `QueenSchedCtrl` 各一路 `QueenSyncWrite`，同拍最多三路；远端源：`QueenEventSlave` 每拍至多一条写 1 置位；GEMM/DMA 控制器内部查询，VPU 通过 `vpuSyncQuery` 查询（未实现） | 设备 completion 的 `error/code`（含 VPU）、设备与两端点执行点与 SCHED 的 `wrErr`、polling/atomic 内存错误、QRD 读错误、timeline 显式回退与赋值冲突、两条指令队列的访存总线错误与配置非法 | Queen 直接接收该 RUN 的 completion（不经 adapter）及其回传目标 | access 相位对 `0x40..0x5F` 的写访问 |
+| 处理语义 | 32 组 32-bit event、8 个 32-bit timeline；查询只读；更新在时钟沿提交，下一周期各端可见。event：`(cur & ~swClr) | hwSet | swSet | remoteSet`（逐位置位优先，三路软件源按位或）；timeline：软件赋值优先，否则 `cur + hwInc + swInc`（三路软件自增按次累加） | 只保留最新一条 fault 的 `{kind, endpoint, code}`，拉高 level `faultIrq`/`irq` 直到软件写 SCHED `0x00` | 按 completion 回传的采样 target 置位 event 的 group/mask，或自增 timeline；不经过 SCHED 暂存 | `PWDATA` 按位写 1 置位、`PSTRB` 未覆盖字节按 0 处理；`PREADY` 恒 1；只能置位，不能清除 |
+| 输出与完成 | `events/timelines` 只读视图，软件经 SCHED `QRD` 读取；`vpuSyncValue` 与查询同周期对齐（未实现） | level 中断保持到软件清除或 reset | 时钟沿提交，下一周期各端点可见 | access 相位 `PSLVERR`：读访问与窗口外写访问为 1，窗口内写为 0 |
+| 边界情形 | signal 与 query 同周期时以提交后状态为准；软件赋值与硬件自增同拍时赋值优先（软件协议禁止混用）；显式回退、或同拍多路显式赋值同一条 timeline 时抑制该次赋值（同拍硬件自增照常累加） | 同拍多源按 `completion(GEMM) > completion(DMA) > completion(VPU) > wrErr(GEMM) > wrErr(DMA) > wrErr(SCHED) > 内存错误 > QRD 读错误 > 回退 > 队列总线错误(GEMM) > 队列总线错误(DMA) > 队列配置非法(GEMM) > 队列配置非法(DMA)` 取一条；同拍新错误优先于清除；不带 pc 归因。队列 `cfgErr` 是电平，只在其**上升沿**报一次，否则软件无法清除 | 三端点同拍各一条 completion 时 event 按位或、timeline 按源数累加，三条都不丢；`enable=0` 或 `mask=0` 为空操作；旧 context 的 completion 不得更新资源 | 远端置位与软件清零同拍逐位置位优先，与硬件/软件置位同拍按位或；flush 仍清零；本地 `QRD` 读通路不变 |
+| 异常关联 | 10.1 | 10.1、10.2 | 10.1、10.2 | 10.1 |
 
 fault 寄存器访问必须独立于 SCHED 暂存的推进：SCHED 通路不参与任何条件等待，fault 逻辑也不得被任何端点的等待门控。
 
-**V2 已删除完成通知机制**（QN-F024 标记已移除）：没有 notify 位、没有 notifyPulse、没有四来源 COUNT/ACK/PENDING/ENABLE。CPU 感知单引擎完成靠设备自己的中断块，跨引擎条件靠 event/timeline。`POLL_EQ/ATOMIC_RMW` 已裁定为**无 CPU 可见完成通知**：前者阻塞 SCHED 派发点、后者发出即放行，效果只体现为后续指令顺序与内存副作用。
+**V2 已删除完成通知机制**（QN-F024 标记已移除）：没有 notify 位、没有 notifyPulse、没有四来源 COUNT/ACK/PENDING/ENABLE。CPU 感知单引擎完成靠设备自己的中断块，跨引擎条件靠 event/timeline。`POLL_EQ/ATOMIC_RMW` 已裁定为**无 CPU 可见完成通知**：前者只阻塞本队列队头、后者发出即放行，效果只体现为后续指令顺序与内存副作用。
 
 ### 5.9 内存主接口、flush 与状态
 
 | 契约项 | QN-F026 | QN-F027 | QN-F028 |
 |---|---|---|---|
 | 前置条件 | 存在 polling/atomic 命令 | 三个触发源之一：SCHED `0x01 RECOVER` 写 / `QCTRL FLUSH` / CPU `flushReq` | 复位释放 |
-| 输入与触发 | SCHED 执行到命令 | `QueenFlushCtrl` 状态机 | 连续评估 |
-| 处理语义 | `QueenMemMaster` 是 AXI4 主口前端，允许 `memInflightDepth`（默认 8）笔在途（每槽同时最多一笔总线事务）；全部单拍 32 位窄访问（`len=0`/`size=2`，`strb` 只置位目标 lane）；读与内部读-改-写固定 ID 0，`extAtomic=true` 时原子事务用唯一 ID=槽号+1；响应按 ID 归槽、**退休按请求序**，READ 结果送 `POLL_EQ` 比较器、ATOMIC 只看 error；同地址后发者等前笔完成；一笔写只要 AW/W 有一通道已握手就先把另一通道发完；地址必须 4-byte 对齐。**它与两条内存队列共用顶层一个 `memAxi`**：`QueenMemArbiter` 做两级仲裁，poll/atomic（`QueenMemMaster`）严格优先，两条队列之间 AW/AR 各自轮询；队列写与取指共用固定 ID `queueAxiId = memInflightDepth + 1`，与原子 ID 段（`1..memInflightDepth`）和 ID 0 都不重叠，响应按 ID 分流后靠发出序 FIFO 路由回原队列 | 两侧四相 req/ack（req↑ → ack↑ → req↓ → ack↓）：先与两设备握手，再等内部与设备全排空，再静默 `flushQuietCycles`（默认 8）拍无扰动，然后清 event/timeline/fault/openGroup，最后回 CPU ack。**`flushReq` 是 sys 级广播，整个 req 有效期间 Queen 都停在 flush 态**；静默窗内任何新指令 fire、迟到 completion 或总线响应都重新计数。flush 期间前端接受并丢弃、在途 QRD 回 `0xdeadbeef`、DSA 队列全丢、内存队列指针清零且未发出的项丢弃（在途响应按计数吞掉；已握手过 AW 或 W 的那一笔必须把突发发完，否则从口会一直等 `WLAST`）、迟到 completion 丢弃、polling 中止；内存事务不可撤销：停发命令、未发出的条目直接退休并抑制 `rdData`/`err`，已发出的事务等响应回来后照常收下 | `QueenTop.idle` = decoder idle（两条内存队列 `idle` + SCHED 空 + 无 pending）&& SCHED 控制器 idle && 两端点控制器 idle && 两 adapter idle（`!active && deviceIdle`）&& 在途读表空（含三响应 FIFO）&& 内存主接口空 && flush 控制器空闲 |
+| 输入与触发 | GEMM/DMA 的 `QueenEndpointSync` 执行到命令 | `QueenFlushCtrl` 状态机 | 连续评估 |
+| 处理语义 | `QueenMemMaster` 是 AXI4 主口前端，允许 `memInflightDepth`（默认 8）笔在途（每槽同时最多一笔总线事务）；全部单拍 32 位窄访问（`len=0`/`size=2`，`strb` 只置位目标 lane）；读与内部读-改-写固定 ID 0，`extAtomic=true` 时原子事务用唯一 ID=槽号+1；响应按 ID 归槽、**退休按请求序**，READ 结果送发起端点的 `POLL_EQ` 比较器、ATOMIC 只看 error；同地址后发者等前笔完成；一笔写只要 AW/W 有一通道已握手就先把另一通道发完；地址必须 4-byte 对齐。**GEMM 与 DMA 两个执行点经 `RRArbiter` 共用这一个 `QueenMemMaster`**，每笔请求发出时在 `pollOwner` 在途 FIFO 记下发起端点，`rdData`/`err` 按它路由回去。**它与两条内存队列共用顶层一个 `memAxi`**：`QueenMemArbiter` 做两级仲裁，poll/atomic（`QueenMemMaster`）严格优先，两条队列之间 AW/AR 各自轮询；队列写与取指共用固定 ID `queueAxiId = memInflightDepth + 1`，与原子 ID 段（`1..memInflightDepth`）和 ID 0 都不重叠，响应按 ID 分流后靠发出序 FIFO 路由回原队列 | 两侧四相 req/ack（req↑ → ack↑ → req↓ → ack↓）：先与两设备握手，再等内部与设备全排空，再静默 `flushQuietCycles`（默认 8）拍无扰动，然后清 event/timeline/fault/openGroup，最后回 CPU ack。**`flushReq` 是 sys 级广播，整个 req 有效期间 Queen 都停在 flush 态**；静默窗内任何新指令 fire、迟到 completion 或总线响应都重新计数。flush 期间前端接受并丢弃、在途 QRD 回 `0xdeadbeef`、DSA 队列全丢、内存队列指针清零且未发出的项丢弃（在途响应按计数吞掉；已握手过 AW 或 W 的那一笔必须把突发发完，否则从口会一直等 `WLAST`）、迟到 completion 丢弃、polling 中止；内存事务不可撤销：停发命令、未发出的条目直接退休并抑制 `rdData`/`err`，已发出的事务等响应回来后照常收下 | `QueenTop.idle` = decoder idle（两条内存队列 `idle` + SCHED 空 + 无 pending）&& 两端点同步执行点 idle && SCHED 控制器 idle && 两端点控制器 idle && 两 adapter idle（`!active && deviceIdle`）&& 在途读表空（含三响应 FIFO）&& 内存主接口空 && flush 控制器空闲 |
 | 输出与完成 | AXI4 主口 `memAxi`（AR/R/AW/W/B），三个主口共用；`r.ready`/`b.ready` 恒 1 | CPU 侧 `flushAck`；设备侧 `gemmFlushReq/ACK`、`dmaFlushReq/ACK` | `idle` 输出 |
-| 边界情形 | 未对齐不发请求，直接报 fault 并消费该命令；`POLL_EQ` 失配后等满 `POLL_INTERVAL` 才重读；`POLL_TIMEOUT` 到期中止本命令并放行派发点，但在途 READ 未回时须等它回来（`rdData` 按请求序在退休时给出，提前放行会被下一条 `POLL_EQ` 的比较器误用）；**`POLL_EQ` 停等，任一时刻至多一笔 READ 在途，且它在途时不允许再发任何事务**；`extAtomic=false` 时读-改-写不是原子的，软件须保证目标地址期间不被其它主机并发写；**poll/atomic 严格优先于队列流量且无硬件保底**（D-21），`POLL_INTERVAL` 下限由软件保证，见 `queenISA.md` | 内部触发没有 sys req 可等，`flushAck` 只有一拍；`POLL_INTERVAL`/`POLL_TIMEOUT` 是软件配置旋钮，不随 flush 复位；排空条件在静默窗内失效则退回排空态；**软件义务**：flush 期间可继续发指令（接受并丢弃），但持续发射会让静默窗永不满足 | 任一条件不满足即 `idle=0`；SCHED `IDLE` 寄存器口径不含在途读表与 flush 控制器 |
-| 异常关联 | 10.1（kind=3：code 0=总线错误、1=地址未对齐、2=POLL_EQ 超时；kind=5：code 0=队列访存总线错误、1=队列配置非法） | 10.2 | 无 |
+| 边界情形 | 未对齐不发请求，直接报 fault 并消费该命令；`POLL_EQ` 失配后等满本队列的 `POLL_INTERVAL` 才重读；`POLL_TIMEOUT` 到期中止本命令并放行本队列，但在途 READ 未回时须等它回来（`rdData` 按请求序在退休时给出，提前放行会被下一条 `POLL_EQ` 的比较器误用）；**每个执行点的 `POLL_EQ` 停等期间至多一笔 READ 在途，且它在途时本执行点不再发任何事务**；`extAtomic=false` 时读-改-写不是原子的，软件须保证目标地址期间不被其它主机并发写；**poll/atomic 严格优先于队列流量且无硬件保底**（D-21），`POLL_INTERVAL` 下限由软件保证，见 `queenISA.md` | 内部触发没有 sys req 可等，`flushAck` 只有一拍；`POLL_INTERVAL`/`POLL_TIMEOUT` 是软件配置旋钮，不随 flush 复位；排空条件在静默窗内失效则退回排空态；**软件义务**：flush 期间可继续发指令（接受并丢弃），但持续发射会让静默窗永不满足 | 任一条件不满足即 `idle=0`；SCHED 不提供可读的 idle 寄存器 |
+| 异常关联 | 10.1（kind=3：code 0=总线错误、1=地址未对齐、2=POLL_EQ 超时，endpoint 为发起端点；kind=5：code 0=队列访存总线错误、1=队列配置非法、2=来源越权） | 10.2 | 无 |
 
 `inst.fire` 是不可撤销边界：已 fire 的指令只能由显式 flush/reset 终止，普通 CPU 流水线 flush 不得撤销。V2 不支持投机接收；若将来引入，必须在 issue payload 中增加 epoch/kill token，并重新定义所有副作用提交点。
 
@@ -454,7 +470,7 @@ fault 寄存器访问必须独立于 SCHED 暂存的推进：SCHED 通路不参�
 
 | 接口/信号 | 方向 | 宽度或类型 | 时钟域 | 含义与有效条件 |
 |---|---|---|---|---|
-| `inst(i)` | 输入 | `Decoupled(QueenIssue{pc, inst})`，i=0..L-1 | 单时钟 | 第 i 条 lane 的 PC 与指令字；`fire` 时 Queen 锁存 `inst`，次拍要求 `rs`；`pc` 供 trap 关联 |
+| `inst(i)` | 输入 | `Decoupled(QueenIssue{pc, inst, source})`，i=0..L-1 | 单时钟 | 第 i 条 lane 的 PC、指令字与发起来源编号（`sourceWidth = max(1, log2Ceil(numSources))` bit，越权判定按它查 `SRC_ALLOW`）；`fire` 时 Queen 锁存 `inst`，次拍要求 `rs`；`pc` 供 trap 关联 |
 | `regRead(2i)` / `regRead(2i+1)` | 输入 | `Valid(UInt(xlen.W))` | 单时钟 | 第 i 条 lane 的 rs1/rs2，交织单向量；仅在对应 lane 上拍 fire 时被采样，无 ready，不可暂停 |
 | `gemm` | 输出 | `Decoupled(Vec(L, Valid(QueenDsaCommand)))` | 单时钟 | GEMM 端点的整包；每 lane 为 `{inst, rs1, rs2}` |
 | `dma` | 输出 | 同上 | 单时钟 | DMA 端点 |
@@ -462,7 +478,9 @@ fault 寄存器访问必须独立于 SCHED 暂存的推进：SCHED 通路不参�
 | `idle`（decoder） | 输出 | `Bool` | 单时钟 | 两条内存队列 `idle`、SCHED 暂存空、无 pending lane |
 | `trap` | 输出 | `Valid(QueenTrap{pc, inst, cause})` | 单时钟 | 同步非法指令，与非法 `inst` 同周期组合产生；无 ready，CPU 必须无条件采样；每周期至多一条 |
 | `qrdUsed` | 输入 | `UInt(log2Ceil(qrdDepth+1).W)` | 单时钟 | 在途读表当前占用（不含本拍分配），来自 `QueenQrdTracker` |
-| `qrdAlloc(i)` | 输出 | `Valid(QueenQrdEntry{pc, rdIndex, source, dummy})` | 单时钟 | 第 i 条 lane 本拍 fire 且为 QRD 时有效；按 lane 序压入在途表 |
+| `qrdAlloc(i)` | 输出 | `Valid(QueenQrdEntry{pc, rdIndex, source, dummy})` | 单时钟 | 第 i 条 lane 本拍 fire 且为 QRD 时有效；按 lane 序压入在途表；越权 lane 以 `dummy=1` 分配 |
+| `srcAllow(s)` | 输入 | `Vec(numSources, UInt(2.W))` | 单时钟 | 来源越权掩码，来自 `QueenSchedCtrl` 的 `0x80 + s`；bit0 允许 GEMM、bit1 允许 DMA |
+| `srcFault(0..1)` | 输出 | `Vec(2, Bool())` | 单时钟 | 本拍有 GEMM(0)/DMA(1) lane 因来源越权被丢弃；顶层据此报 fault kind=5/code 2 |
 | `flushing` | 输入 | `Bool` | 单时钟 | 来自 `QueenFlushCtrl` 的 flush 电平；期间接受并丢弃、清队列指针 |
 | `qBase(0..1)` / `qCap(0..1)` | 输入 | `Vec(2, UInt(xlen.W))` / `Vec(2, UInt(log2Ceil(cmdRingDepth+1).W))` | 单时钟 | 两条内存队列的基址与容量，来自 `QueenSchedCtrl` 的 `0x70..0x73` |
 | `qWptr(0..1)` / `qRptr(0..1)` | 输出 | `Vec(2, UInt(log2Ceil(cmdRingDepth).W))` | 单时钟 | 已提交写指针与读指针（条目序号），送 `QueenSchedCtrl` 的 `0x74..0x77` |
@@ -482,10 +500,11 @@ fault 寄存器访问必须独立于 SCHED 暂存的推进：SCHED 通路不参�
 | `gemmWrErr` / `dmaWrErr` | 输入 | `Vec(nativeWidth, Bool())` | 单时钟 | 设备写错误 per-lane pulse，按端点 OR 归约后锁存为 fault(kind=1) |
 | `gemmDeviceIdle` / `dmaDeviceIdle` | 输入 | `Bool` | 单时钟 | 设备强 idle，定义见 5.6 |
 | `memAxi` | 输出 | `master(Axi4(cfg.memAxiConfig))` | 单时钟 | 顶层唯一的系统内存 AXI4 主口：`QueenMemMaster`（poll/atomic）+ 两条内存队列三主口经 `QueenMemArbiter` 仲裁；`memDataBits` 默认 256；读与内部读-改-写 ID 0、原子事务唯一 ID=槽号+1、队列流量固定 ID `queueAxiId`；`extAtomic=true` 时带 `aw.atop`；`r.ready`/`b.ready` 恒 1 |
+| `eventApb` | 输入 | `slave(Apb4(Apb4Config(addressWidth=32, dataWidth=32, useSlaveError=true)))` | 单时钟 | 事件区 APB4 从口（QN-F036）：只解码 `0x40..0x5F` 写 1 置位，`PREADY` 恒 1；读访问与窗口外写访问无副作用并回 `PSLVERR` |
 | `flushReq` / `flushAck` | 输入/输出 | `Bool` / `Bool` | 单时钟 | CPU 侧四相恢复握手：req↑ → ack↑ → req↓ → ack↓ |
 | `gemmFlushReq` / `dmaFlushReq` | 输出 | `Bool` | 单时钟 | Queen 向设备发起的四相 flush 请求 |
 | `gemmFlushAck` / `dmaFlushAck` | 输入 | `Bool` | 单时钟 | 设备四相 flush 应答；两路都走完才进入排空 |
-| `idle` | 输出 | `Bool` | 单时钟 | 多层强 idle 之与：decoder（含两条内存队列）&& SCHED 控制器 && 两端点控制器 && 两 adapter（含 deviceIdle）&& 在途读表（含响应 FIFO）&& 内存主接口 && flush 控制器 |
+| `idle` | 输出 | `Bool` | 单时钟 | 多层强 idle 之与：decoder（含两条内存队列）&& 两端点同步执行点 && SCHED 控制器 && 两端点控制器 && 两 adapter（含 deviceIdle）&& 在途读表（含响应 FIFO）&& 内存主接口 && flush 控制器 |
 | `events` / `timelines` | 输出 | `Vec(32, UInt(32.W))` / `Vec(8, UInt(32.W))` | 单时钟 | 同步资源只读视图，时钟沿提交后次拍可见 |
 | `faultValid` / `faultKind` / `faultEndpoint` / `faultCode` | 输出 | `Bool` / `UInt(faultKindWidth.W)` / `UInt(2.W)` / `UInt(faultCodeWidth.W)` | 单时钟 | 最新一条故障记录；kind 0=设备执行错误/1=写非法地址/2=timeline 回退/3=内存错误/4=QRD 读错误/5=指令队列（code 0=队列访存总线错误、1=队列配置非法）；endpoint GEMM=0、DMA=1、VPU=2、SCHED=3 |
 | `faultIrq` / `irq` | 输出 | `Bool` | 单时钟 | level，均等于 `faultValid`（V2 无通知中断） |
@@ -503,7 +522,9 @@ fault 寄存器访问必须独立于 SCHED 暂存的推进：SCHED 通路不参�
 
 `QueenEndpointCtrl`（每端点一个）已实现端口：`in/out`（整包 `Decoupled`）、`events/timelines` 只读输入、`backendIdle`（接 `adapter.idle`）、`idle`。转发切片按原序压缩到 lane 0 起，切片含 `QWR/QRD/RUN`；beat 切分由 adapter 负责。
 
-`QueenSchedCtrl` 已实现端口：`in`（SCHED 暂存整包）、`sw`（`Output(QueenSyncWrite)`，每拍至多一条）、`resp`（`Decoupled(QueenDsaRegResp)`，QRD 读响应）、`wrErr`（`Vec(L, Bool())`，非法写地址 per-lane pulse）、`faultClear`（`Bool`，写 `0x00` 当拍 pulse）、`flushTrig`（`Bool`，写 `0x01` 或执行 `FLUSH` 当拍 pulse）、`memReq`（`Decoupled(QueenMemReq)`）、`rdData`（`Flipped(Valid(UInt(32.W)))`）、`memUsed`、`addrErr`（`Bool`，未对齐 pulse）、`timeout`（`Bool`，`POLL_EQ` 超时中止当拍 pulse）、`qBase`/`qCap`（`Vec(2, ...)`，队列配置寄存器输出）、`qWptr`/`qRptr`/`qState`（`Vec(2, ...)`，队列观测寄存器输入）、`events/timelines/faultValid/faultKind/faultEndpoint/faultCode` 只读输入、`idleIn`（不含本模块与在途读的派发通路 idle）、`flushing`、`idle`。
+`QueenSchedCtrl` 已实现端口：`in`（SCHED 暂存整包）、`sw`（`Output(QueenSyncWrite)`，每拍至多一条）、`resp`（`Decoupled(QueenDsaRegResp)`，QRD 读响应）、`wrErr`（`Vec(L, Bool())`，非法写地址 per-lane pulse）、`faultClear`（`Bool`，写 `0x00` 当拍 pulse）、`flushTrig`（`Bool`，写 `0x01` 或执行 `FLUSH` 当拍 pulse）、`trace`（`Valid(QueenTraceRecord)`）、`qBase`/`qCap`（`Vec(2, ...)`，队列配置寄存器输出）、`qWptr`/`qRptr`/`qState`（`Vec(2, ...)`，队列观测寄存器输入）、`events/timelines/faultValid/faultKind/faultEndpoint/faultCode` 只读输入、`flushing`、`idle`（本模块空闲，取 `!active`）。`memReq`/`rdData`/`memUsed`/`addrErr`/`timeout` 已随 `POLL_EQ`/`ATOMIC_RMW` 的执行点搬迁而删除。
+
+`QueenEndpointSync`（GEMM/DMA 各一个）已实现端口：`in`/`out`（整包 `Decoupled`）、`sw`（`Output(QueenSyncWrite)`）、`wrErr`（`Bool`，本队列窗口地址非法写的 pulse）、`devResp`（`Flipped(Decoupled(QueenDsaRegResp))`，设备读响应，直通转发）、`resp`（`Decoupled(QueenDsaRegResp)`，接 `QueenQrdTracker` 对应端点的响应 FIFO）、`memReq`（`Decoupled(QueenMemReq)`，经 `RRArbiter` 进 `QueenMemMaster`）、`rdData`（`Flipped(Valid(UInt(32.W)))`，按 `pollOwner` 路由回来）、`memUsed`、`addrErr`、`timeout`、`flushing`、`idle`。
 
 `QueenCmdQueueMem`（GEMM/DMA 各一个）已实现端口：`in`（整包 `Flipped(Decoupled)`，写侧收下即应答）、`admit`（`Bool`，给 decoder 的准入判定）、`out`（整包 `Decoupled`，读侧 `presenting` 态给出）、`axi`（`master(Axi4(cfg.memAxiConfig))`）、`base`/`cap`（配置输入）、`flushing`、`wptr`/`rptr`/`wrOutstanding`/`empty`/`busErr`/`cfgErr`、`idle`。
 
@@ -511,11 +532,13 @@ fault 寄存器访问必须独立于 SCHED 暂存的推进：SCHED 通路不参�
 
 `QueenQrdTracker` 已实现端口：`alloc`（`Flipped(Vec(L, Valid(QueenQrdEntry{pc, rdIndex, source, dummy})))`）、`used`、`resp`（`Vec(3, Flipped(Decoupled(QueenDsaRegResp)))`，ready 恒 1）、`asyncRd`、`rdError`（`Valid(UInt(2.W))`，来源编码）、`markDummy`（flush 入口拍把全部 entry 标为 dummy）、`flushing`（丢弃旧响应并排空 FIFO）、`idle`。
 
-`QueenMemMaster` 已实现端口：`req`（来自 SCHED）、`axi`（`master(Axi4(cfg.memAxiConfig))`，系统内存）、`rdData`（只送 READ 结果）、`err`、`drop`（flush 期间停发命令、把未发出的条目直接退休并抑制 stale 结果/错误）、`used`、`idle`。
+`QueenMemMaster` 已实现端口：`req`（来自两个 `QueenEndpointSync` 的 `RRArbiter`）、`axi`（`master(Axi4(cfg.memAxiConfig))`，系统内存）、`rdData`（只送 READ 结果，按 `pollOwner` 路由回发起端点）、`err`、`drop`（flush 期间停发命令、把未发出的条目直接退休并抑制 stale 结果/错误）、`used`、`idle`。
 
 `QueenFlushCtrl` 已实现端口：`trig`（内部 pulse）、`cpuReq`/`cpuAck`、`devReq`（`Vec(2, Bool())`）/`devAck`、`drained`、`disturb`（静默窗扰动：任何指令 fire、迟到 completion、总线响应）、`flushing`（电平，整个 req 有效期间为 1）、`start`（入口拍 pulse）、`clearState`（静默窗满足拍 pulse）、`idle`。构造参数 `quietCycles` 取自 `cfg.flushQuietCycles`。
 
-`QueenSyncState` 已实现端口：`completion`（`Input(Vec(2, Valid(QueenDsaCompletion)))`）、`sw`（`Input(QueenSyncWrite)`）、`events/timelines` 只读输出、`rollback/rollbackId`、`clear`（flush 清状态拍清零）。只消费 `hwSignal` 与软件写，trace 字段与 `error/code` 不进本模块。
+`QueenSyncState` 已实现端口：`completion`（`Input(Vec(3, Valid(QueenDsaCompletion)))`，GEMM/DMA/VPU 各一路）、`sw`（`Input(Vec(3, QueenSyncWrite))`，0=GEMM、1=DMA、2=SCHED 的软件 SIGNAL 源，同拍最多三路）、`remote`（`Input(Valid(QueenSyncRemote{group, mask}))`，事件区总线从口的置位源，每拍至多一条）、`events/timelines` 只读输出、`timelineErr`/`timelineErrId`（显式回退或同拍多路赋值冲突，`timelineErrId` 无错误时恒为 0）、`clear`（flush 清状态拍清零）。只消费 `hwSignal`、三路软件写与远端写，trace 字段与 `error/code` 不进本模块。
+
+`QueenEventSlave` 已实现端口：`apb`（`slave(Apb4(Apb4Config(addressWidth=32, dataWidth=32, useSlaveError=true)))`）、`set`（`Output(Valid(QueenSyncRemote))`，access 相位写事件区时有效）。
 
 ### 6.2 目标顶层端口清单
 
@@ -543,6 +566,7 @@ fault 寄存器访问必须独立于 SCHED 暂存的推进：SCHED 通路不参�
 | `vpuCompletion` | 输入 | `Flipped(Valid(QueenDsaCompletion))` | 单时钟 | 已实现：VPU 唯一的 Queen 通路，与 GEMM/DMA 同权进 sync 与 fault（endpoint=2）；flush 期间丢弃 |
 | `gemmTrace` / `dmaTrace` / `schedTrace` | 输出 | `Valid(QueenTraceRecord{swTag, hwTag})` | 单时钟 | 已实现：`TRACE_TAG` 在派发口消费当拍吐出，`hwTag` 恒 0；三端口独立无 ready |
 | `memAxi` | 输出 | `master(Axi4(cfg.memAxiConfig))` | 单时钟 | 已实现：顶层唯一系统内存 AXI4 主口，poll/atomic 与两条指令队列共用；`memInflightDepth` 笔 poll/atomic 在途 + 两条队列各至多 2 笔在途写、1 笔在途读；响应按 ID 分流，队列流量靠发出序 FIFO 路由 |
+| `eventApb` | 输入 | `slave(Apb4(Apb4Config(addressWidth=32, dataWidth=32, useSlaveError=true)))` | 单时钟 | 已实现：事件区 APB4 从口（QN-F036），只解码 `0x40..0x5F` 写 1 置位；读访问与窗口外写访问回 `PSLVERR` 且无副作用 |
 
 ### 6.3 协议与握手
 
@@ -558,7 +582,8 @@ fault 寄存器访问必须独立于 SCHED 暂存的推进：SCHED 通路不参�
 - 只有 `asyncRd` 一条结果通路：`rd≠x0` 时 fire 并出队（读错误写回 `0xdeadbeef`）；`rd=x0` 时不 fire，Queen 内部直接出队。`trap` 只报前端非法（cause 1..8）；读错误是异步错误，走 fault kind=4 + `faultIrq`。
 - Queen 侧 `gemmResp.ready`/`dmaResp.ready` 恒 1：准入已为每条在途 QRD 预留响应槽，设备不得被读响应反压。
 - VPU 同步查询必须组合返回，不能引入会与 `WAIT` 形成循环等待的握手回路。
-- 指令队列与 polling/atomic **共用**顶层一个 `memAxi`：poll/atomic 严格优先、两条队列之间轮询，队列不得反过来饿死 poll/atomic；`POLL_INTERVAL` 下限由软件保证（见 `queenISA.md`）。
+- 指令队列与 polling/atomic **共用**顶层一个 `memAxi`：poll/atomic 严格优先、两条队列之间轮询，队列不得反过来饿死 poll/atomic；`POLL_INTERVAL` 下限由软件保证（见 `queenISA.md`）。GEMM 与 DMA 两个端点执行点之间对 `QueenMemMaster` 轮询，互不饿死。
+- 设备侧**不得使用** 10 位寄存器地址的 `0x300..0x3FF` 段：该段由 Queen 的两条端点队列拦截并自行应答（8.3.2），GEMM/DMA 的 `QWR1`/`QRD` 指向该段时不会到达设备。
 
 ## 7. 数据表示规范
 
@@ -585,7 +610,7 @@ fault 寄存器访问必须独立于 SCHED 暂存的推进：SCHED 通路不参�
 
 ### 7.3 存储布局与地址约定
 
-polling/atomic 使用 32-bit、4-byte 对齐的物理地址（`QueenMemReq.address` 宽 `xlen`）；`ATOMIC_RMW` 只能用于平台保证原子性且由 Scheduler 独占的地址区间。物理地址空间归属与总线错误编码由平台定义；polling 超时阈值是运行期寄存器 SCHED `0x03 POLL_TIMEOUT`（复位 0=禁用），不是平台常量。
+polling/atomic 使用 32-bit、4-byte 对齐的物理地址（`QueenMemReq.address` 宽 `xlen`）；`ATOMIC_RMW` 只能用于平台保证原子性且由 Scheduler 独占的地址区间。物理地址空间归属与总线错误编码由平台定义；polling 超时阈值是每条队列自己的运行期寄存器 `0x301+0x10q POLL_TIMEOUT`（复位 0=禁用，8.3.2），不是平台常量。
 
 ## 8. 配置与寄存器规范
 
@@ -594,6 +619,7 @@ polling/atomic 使用 32-bit、4-byte 对齐的物理地址（`QueenMemReq.addre
 | 参数 | 默认值 | 合法范围/依赖 | 影响 |
 |---|---|---|---|
 | `instructionLanes` | 4 | `>= 1`（elaboration `require`） | 每包 lane 数、出口向量宽度、次拍 `rs` 端口数 |
+| `numSources` | 1 | `>= 1`（`require`） | 发起指令的来源个数；每个来源一份 `SRC_ALLOW` 越权掩码。派生 `sourceWidth = max(1, log2Ceil(numSources))`，即 `QueenIssue.source` 的位宽（单来源时保留 1 bit，端口不随配置消失） |
 | `nativeLanes` | 0 | `>= 0` 且派生 `nativeWidth` 落在 `1..instructionLanes`（`require`） | 原生配置命令出口并行度；0 表示与 `instructionLanes` 对齐 |
 | `cmdRingDepth` | 16 | `>= 2`（`require`） | GEMM/DMA **每端点**内存指令队列的条目数上限；软件配的 `Q_CAP_*` 不得超过它。队列本体在系统内存，片上只占在途写/读缓冲 |
 | `qrdDepth` | 16 | `>= 1`（`require`） | 系统内 QRD 总数上限（已 accept 未执行 + 执行中 + 已应答未退休），也是每个来源响应 FIFO 的深度；不必是 2 的幂 |
@@ -613,12 +639,13 @@ polling/atomic 使用 32-bit、4-byte 对齐的物理地址（`QueenMemReq.addre
 
 ### 8.2 运行期配置
 
-运行期配置集中在 SCHED 端点寄存器（8.3.1）：
+运行期配置分两处：SCHED 端点寄存器（8.3.1）与两条 GEMM/DMA 队列各自的 Queen 内部窗口（8.3.2）。
 
-- polling 间隔 `POLL_INTERVAL`（`0x02`）：正整数，复位默认 8 周期，写 0 非法（报 `wrErr` 且保持原值）；**不随 flush 复位**。
-- polling 超时 `POLL_TIMEOUT`（`0x03`）：一条 `POLL_EQ` 的最大 cycle 数，复位 **0 = 禁用**；到期报 fault 并中止该命令，是否 flush 由软件决定；**不随 flush 复位**。
+- polling 间隔 `POLL_INTERVAL`（队列窗口 `0x300+0x10q`，q=0 GEMM / 1 DMA）：正整数，复位默认 8 周期，写 0 非法（报 `wrErr` 且保持原值）；**不随 flush 复位**，两条队列各持一份。
+- polling 超时 `POLL_TIMEOUT`（队列窗口 `0x301+0x10q`）：一条 `POLL_EQ` 的最大 cycle 数，复位 **0 = 禁用**；到期报 fault 并中止该命令，是否 flush 由软件决定；**不随 flush 复位**。
 - 恢复触发 `RECOVER`（`0x01`）：任意值写入即触发一次 flush，与 `QCTRL FLUSH`、CPU `flushReq` 端口等价。该路径在 `QueenSchedCtrl` 就地执行，不经过可能被冻结的普通命令队列。
-- 指令队列基址与容量 `Q_BASE_GEMM/DMA`（`0x70`/`0x71`）、`Q_CAP_GEMM/DMA`（`0x72`/`0x73`）：**只能由 `QWR1` 写**。基址必须 64 字节对齐，容量 `1..cmdRingDepth`，且 `base + cap × 64` 不得越过 32 位地址空间，否则 `cfgErr` 置位并报 kind=5/code 1。`Q_CAP_* = 0`（复位值）表示该队列禁用：该端点 lane 的 `ready` 恒 0。配置写走 SCHED 通路，与 GEMM/DMA 队列之间**没有顺序保证**，软件必须在该队列发第一条指令之前完成配置；运行中改配置需自行保证该队列已空。
+- 指令队列基址与容量 `Q_BASE_GEMM/DMA`（`0x70`/`0x71`）、`Q_CAP_GEMM/DMA`（`0x72`/`0x73`）：**只能由 `QWR1` 写**。基址必须 64 字节对齐，容量 `1..cmdRingDepth`，且 `base + cap × 64` 不得越过 32 位地址空间，否则 `cfgErr` 置位并报 kind=5/code 1。`Q_CAP_* = 0`（复位值）表示该队列禁用：该端点指令按**来源越权**处理——lane 照常 fire 但被丢弃，并报 kind=5/code 2（QN-F038）。配置写走 SCHED 通路，与 GEMM/DMA 队列之间**没有顺序保证**，软件必须在该队列发第一条指令之前完成配置；运行中改配置需自行保证该队列已空。
+- 来源越权掩码 `SRC_ALLOW[s]`（`0x80 + s`，s = 来源编号）：**只能由 `QWR1` 写**，复位全 1。bit0 允许 GEMM、bit1 允许 DMA，SCHED 恒允许；`s >= numSources` 的来源编号按全 0 掩码处理（越权）。
 - 硬件信号目标 `HW_SIGNAL_TARGET[e]`：只对 GEMM/DMA 端点存在，属于该端点的设备配置寄存器。软件在 `RUN` 之前用 `QWR` 写入，设备在完成点应用；运行时改写只影响后续启动的 RUN。
 
 这些配置的更新在时钟沿生效；同一周期内的 signal 与 query 关系见 5.8。
@@ -633,41 +660,56 @@ polling/atomic 使用 32-bit、4-byte 对齐的物理地址（`QueenMemReq.addre
 |---|---|---|---|---|
 | `0x00` | `FAULT_CLEAR` | WO | 0 | 任意值写入即清 `faultValid`；同拍新错误优先。读回 0 且报 `err` |
 | `0x01` | `RECOVER` | WO | 0 | 任意值写入即触发一次 flush（5.9）。读回 0 且报 `err` |
-| `0x02` | `POLL_INTERVAL` | RW | 8 | `POLL_EQ` 失配后的重读间隔（cycle）；**写 0 非法**，报 `wrErr` 且保持原值 |
-| `0x03` | `POLL_TIMEOUT` | RW | 0 | 一条 `POLL_EQ` 的最大 cycle 数；**0 = 禁用**。到期报 kind=3/code=2 并中止该命令、放行派发点 |
-| `0x04..0x3F` | 保留 | — | 0 | 写报 `wrErr`，读报 `err=1` 且 `data=0` |
-| `0x40..0x5F` | `EVENT[0..31]` | RO | 0 | `events[addr-0x40]` 的 32-bit 当前值 |
+| `0x02..0x3F` | 保留 | — | 0 | 写报 `wrErr`，读报 `err=1` 且 `data=0`（`0x02 POLL_INTERVAL`/`0x03 POLL_TIMEOUT` 已删除，改到队列侧窗口 8.3.2） |
+| `0x40..0x5F` | `EVENT[0..31]` | RO | 0 | `events[addr-0x40]` 的 32-bit 当前值；同一地址窗口另由顶层 APB4 从口 `eventApb` 开放写 1 置位（QN-F036），`QWR` 侧仍只读 |
 | `0x60..0x67` | `TIMELINE[0..7]` | RO | 0 | `timelines[addr-0x60]` 的 32-bit 当前值 |
 | `0x68` | `FAULT_VALID` | RO | 0 | 最新一条 fault 的有效标志 |
-| `0x69` | `FAULT_KIND` | RO | 0 | 3 bit：0=设备执行错误 / 1=写非法地址 / 2=timeline 回退 / 3=内存错误（code 0=总线错误、1=未对齐、2=POLL_EQ 超时）/ 4=QRD 读错误（code 恒 0）/ 5=指令队列（code 0=队列访存总线错误、1=队列配置非法） |
+| `0x69` | `FAULT_KIND` | RO | 0 | 3 bit：0=设备执行错误 / 1=写非法地址 / 2=timeline 回退 / 3=内存错误（code 0=总线错误、1=未对齐、2=POLL_EQ 超时）/ 4=QRD 读错误（code 恒 0）/ 5=指令队列（code 0=队列访存总线错误、1=队列配置非法、2=来源越权） |
 | `0x6A` | `FAULT_ENDPOINT` | RO | 0 | GEMM=0、DMA=1、VPU=2、SCHED=3；kind=5 时 0/1 指 GEMM/DMA 队列、3 指配置类 |
 | `0x6B` | `FAULT_CODE` | RO | 0 | `faultCodeWidth` 位错误码 |
-| `0x6C` | `IDLE` | RO | 1 | bit0 = 派发通路强 idle（见下） |
 | `0x70` | `Q_BASE_GEMM` | RW | 0 | GEMM 队列基址（字节，32 位；低 6 位必须为 0） |
 | `0x71` | `Q_BASE_DMA` | RW | 0 | 同上 |
-| `0x72` | `Q_CAP_GEMM` | RW | 0 | GEMM 队列容量（项数，`0..cmdRingDepth`）；**0 = 禁用该队列** |
+| `0x72` | `Q_CAP_GEMM` | RW | 0 | GEMM 队列容量（项数，`0..cmdRingDepth`）；**0 = 禁用该队列**，该端点指令按来源越权丢弃并报 kind=5/code 2 |
 | `0x73` | `Q_CAP_DMA` | RW | 0 | 同上 |
 | `0x74` | `Q_WPTR_GEMM` | RO | 0 | 已提交写指针（项序号，调试用） |
 | `0x75` | `Q_WPTR_DMA` | RO | 0 | 同上 |
 | `0x76` | `Q_RPTR_GEMM` | RO | 0 | 读指针（调试用） |
 | `0x77` | `Q_RPTR_DMA` | RO | 0 | 同上 |
 | `0x78` | `Q_OSTATE` | RO | 0 | GEMM 队列的 `{empty, wrOutstanding}`（3 bit，bit0 选队列故 `0x78` 恒给 GEMM；调试用，正常运行不轮询） |
-| `0x6D..0x6F` | 保留 | — | 0 | 写报 `wrErr`，读报 `err=1` 且 `data=0` |
-| `0x79..0x3FF` | 保留 | — | 0 | 写报 `wrErr`，读报 `err=1` 且 `data=0` |
+| `0x80 + s` | `SRC_ALLOW[s]` | RW | 3 | s = 来源编号（`0..numSources-1`）；bit0 允许 GEMM、bit1 允许 DMA，SCHED 恒允许；写只取 `rs1[1:0]`。`s >= numSources` 的地址写报 `wrErr`、读报 `err=1` |
+| `0x6C..0x6F` | 保留 | — | 0 | 写报 `wrErr`，读报 `err=1` 且 `data=0`（`0x6C` 原为 `IDLE`，已删除） |
+| `0x79..0x7F`、`0x80+numSources..0x3FF` | 保留 | — | 0 | 写报 `wrErr`，读报 `err=1` 且 `data=0` |
 
 四个 fault 字段是**四个独立寄存器**，不打包成一个字：软件按需单读，避免读改写竞争。
 
-`0x70..0x78` **只接受 `QWR1`**：`QWR2` 的 `regBase` 只有 6 位（覆盖 `0x00..0x3F`），够不到该区；用 `QWR2` 指向该区会按非法写地址报 `wrErr`。
+`0x70..0x73`（队列基址/容量）与 `0x80 + s`（来源掩码）**只接受 `QWR1` 写**：`QWR2` 的 `regBase` 只有 6 位（覆盖 `0x00..0x3F`），够不到这两区，用 `QWR2` 指向它们会按非法写地址报 `wrErr`；`0x74..0x78` 是只读观测寄存器，写一律报 `wrErr`。
 
-四个 fault 字段是**四个独立寄存器**，不打包成一个字：软件按需单读，避免读改写竞争。
+执行纪律：队头连续的 `QWR1/QWR2` 切片**一拍并行执行**（`wrErr` 为 per-lane pulse，`FAULT_CLEAR`/`RECOVER` 按 lane OR 归约）；`QRD`/`SIGNAL_EVENT`/`SIGNAL_TIMELINE`/`TRACE_TAG`/`FLUSH` 各独占一拍。因此 `QWR → SIGNAL → QRD` 天然保序，不需要额外握手。指向 `0x00` 的 `QWR2` 仍会同时触发清除与 `wrErr`，软件应只用 `QWR1` 写 `FAULT_CLEAR`/`RECOVER`。
 
-`IDLE` 的 bit0 = `decoder.idle && 两端点控制器.idle && 两 adapter.idle（含 deviceIdle）&& schedCtrl.idle`，**不含在途读表与 flush 控制器**——否则读 `IDLE` 的那条 QRD 自身就把读回值钉死为 0。顶层 `idle` 端口额外与在途读表空、内存主接口空、flush 控制器空闲取与，口径比 `IDLE` 寄存器更严。
+`POLL_EQ`/`ATOMIC_RMW` 不再由 SCHED 执行，改由各端点队列自己的 `QueenEndpointSync` 执行（5.7、5.9）：前者只阻塞本队列队头，后者发出即放行，两者都不产生 CPU 可见完成通知。因此 SCHED 通路**不再被任何队列里未完成的 `POLL_EQ` 挡住**，写 `0x00` 清 fault 随时可达。
 
-执行纪律：队头连续的 `QWR1/QWR2` 切片**一拍并行执行**（`wrErr` 为 per-lane pulse，`FAULT_CLEAR`/`RECOVER` 按 lane OR 归约，同拍多 lane 写 `POLL_INTERVAL`/`POLL_TIMEOUT` 以 lane 序最后一条为准）；`QRD`/`SIGNAL_EVENT`/`SIGNAL_TIMELINE`/`TRACE_TAG`/`POLL_EQ`/`ATOMIC_RMW`/`FLUSH` 各独占一拍。因此 `QWR → SIGNAL → QRD` 天然保序，不需要额外握手。`QWR2` 的第二个地址是 `regBase+1`：`0x02/0x03` 相邻且都合法，一条 `QWR2` 可一拍同时写间隔与超时；指向 `0x00` 的 `QWR2` 仍会同时触发清除与 `wrErr`，软件应只用 `QWR1` 写 `FAULT_CLEAR`/`RECOVER`。
+#### 8.3.2 GEMM/DMA 队列侧 Queen 内部寄存器窗口 `0x300..0x3FF`（已实现，QN-F037）
 
-`POLL_EQ`/`ATOMIC_RMW` 由 `QueenMemMaster` 执行（5.9）：前者阻塞派发点直到读值相等，后者发出即放行，两者都不产生 CPU 可见完成通知。
+每条 GEMM/DMA 队列在队列读侧与 `QueenEndpointCtrl` 之间有一个 `QueenEndpointSync`，它拦截设备 10 位寄存器地址高段 `0x300..0x3FF` 的 `QWR1`/`QRD`：**这些访问不转发给设备，由 Queen 自己的寄存器从口应答**。设备侧不需要改寄存器排布，但不得占用该地址段（现状 WorkerBee 最大 `0x4C`、ForagerBee `numCfg = 0x23`，均无冲突）。
 
-#### 8.3.2 设备侧硬件信号目标
+| 地址 | 名称 | 访问属性 | 复位值 | 功能 |
+|---|---|---|---|---|
+| `0x300` | `POLL_INTERVAL_GEMM` | RW | 8 | GEMM 队列 `POLL_EQ` 失配后的重读间隔（cycle）；**写 0 非法**，报该端点 `wrErr` 且保持原值 |
+| `0x301` | `POLL_TIMEOUT_GEMM` | RW | 0 | GEMM 队列一条 `POLL_EQ` 的最大 cycle 数；**0 = 禁用**。到期报 kind=3/code=2（endpoint=GEMM）并中止该命令、放行本队列 |
+| `0x310` | `POLL_INTERVAL_DMA` | RW | 8 | 同上，DMA 队列 |
+| `0x311` | `POLL_TIMEOUT_DMA` | RW | 0 | 同上，DMA 队列 |
+| `0x320..0x36F` | 保留（预留给循环参数） | — | 0 | 写报该端点 `wrErr`，读报 `err=1` 且 `data=0` |
+| 其余 `0x302..0x30F`、`0x312..0x31F`、`0x370..0x3FF` | 保留 | — | 0 | 写报该端点 `wrErr`，读报 `err=1` 且 `data=0` |
+
+访问规则：
+
+- **只接受 `QWR1`**：`QWR2` 的 `regBase` 只有 6 位（覆盖 `0x00..0x3F`），够不到该段。
+- **只能访问本队列的地址**：GEMM 队列写 `0x310`/`0x311`（或反之）按非法地址报 `wrErr`，不改变任何寄存器。
+- **`QRD` 由 Queen 直接应答**，应答接进 `QueenQrdTracker` 对应端点的响应通路（tracker 结构不变）；为保持同端点响应按程序序写回，本地窗口读必须等**已转发给设备且尚未应答的 QRD 全部应答之后**才应答（设备响应始终直通，不被本地读阻塞）。
+- `POLL_INTERVAL`/`POLL_TIMEOUT` 落在队列侧是为了与本队列的 `POLL_EQ` 保持程序顺序：走 SCHED 寄存器无法保证与端点队列的先后。
+- 两个寄存器**不随 flush 复位**，两条队列各持一份、互不影响。
+
+#### 8.3.3 设备侧硬件信号目标
 
 硬件信号目标不放在 Scheduler 地址空间，而是 GEMM/DMA 设备公共契约区的固定地址寄存器（`0x080/0x081`，完整分区与字段见 `queenHarewareInterface.md` 第 13 章），由 `QWR1` 写入；设备在 `start`（`RUN` 被接受）当拍采样，完成时随 completion 回传：
 
@@ -688,7 +730,7 @@ Queen、Scalar Core 与各 DSA 默认同一时钟域。本文所有时序均以�
 
 ### 9.2 复位与初始化
 
-复位为 Chisel 隐式同步复位，在时钟沿生效。复位后每 lane 的 `pending` 为 0，两条内存队列的 `awptr`/`cwptr`/`rptr`/`count`/在途计数全为 0、**`Q_BASE_*`/`Q_CAP_*` 寄存器为 0（队列禁用）**，两个 openGroup 位为 0，adapter 的 `active/base` 为 0，队列项内容与暂存不参与判定，出口 `valid` 与 `trap.valid` 为 0。复位期间 `inst.ready` 可能为高，上游应同时保持复位或在释放后重新发起指令，不得依赖复位期间被接受的指令。
+复位为 Chisel 隐式同步复位，在时钟沿生效。复位后每 lane 的 `pending` 为 0，两条内存队列的 `awptr`/`cwptr`/`rptr`/`count`/在途计数全为 0、**`Q_BASE_*`/`Q_CAP_*` 寄存器为 0（队列禁用）**、**`SRC_ALLOW[*]` 寄存器为全 1（所有来源对 GEMM/DMA 都放行）**，两个 openGroup 位为 0，adapter 的 `active/base` 为 0，队列项内容与暂存不参与判定，出口 `valid` 与 `trap.valid` 为 0。复位期间 `inst.ready` 可能为高，上游应同时保持复位或在释放后重新发起指令，不得依赖复位期间被接受的指令。
 
 目标契约要求复位后前端、QRD 顺序表、端点队列与 native adapter 全部为空，设备配置寄存器取寄存器表规定的复位值，Queen 侧 openGroup 清零、credit 与设备重新对齐，event/timeline 与 fault 状态按规范复位，`irq` 拉低，且不存在旧 context 的 completion。
 
@@ -707,7 +749,7 @@ cycle N+2… : 队列项经 AW/W 写进系统内存；边界项的 B 响应返�
 
 GEMM/DMA 侧从 `inst.fire` 到端点出口不再有固定拍数：取决于总线往返、仲裁与边界项位置。**只有带 `RUN`/`QRD` 边界的项才会被取指**，因此软件必须在每组配置写的末尾补一条 `RUN`（或 `QRD`），否则这批写会一直留在内存里不执行。
 
-反压出现在入口 `inst.ready`、队列内部（在途写表满、`Q_CAP_*` 满、配置非法或禁用）与出口 `out.ready`。出口不 ready 时读指针不动，`rptr =/= cwptr` 期间不再发新的 AR；上游在 `valid && !ready` 期间必须保持 `inst` 稳定，Queen 不会缓存未被 fire 的指令。
+反压出现在入口 `inst.ready`、队列内部（在途写表满、`Q_CAP_*` 满、配置非法或禁用）与出口 `out.ready`。出口不 ready 时读指针不动，`rptr =/= cwptr` 期间不再发新的 AR；上游在 `valid && !ready` 期间必须保持 `inst` 稳定，Queen 不会缓存未被 fire 的指令。越权 lane 不参与资源反压：只要同包更早的 lane 没有把本 lane 挡住、且在途读表有余量，它就 fire 并被丢弃（QN-F038）。
 
 内存队列的 `in.ready = flushing || (enabled && 待发项缓冲有位 && 占用 < Q_CAP)`，`admit` 比它多留一格（见 5.1）；设计假设 5.1 的入口准入判断已经保证写侧 `in.fire` 必定成立。SCHED 暂存的 `enq.ready` 同理由 5.1 的准入规则保证。
 
@@ -723,13 +765,14 @@ GEMM/DMA 侧从 `inst.fire` 到端点出口不再有固定拍数：取决于总�
 | 已实现：配置写非法地址（GEMM/DMA 设备） | 设备 `wrErr` per-lane pulse | `fault{kind=1,endpoint,code=0}` | 该写被设备丢弃，后续 `RUN` 会用旧配置 | 软件写 SCHED `0x00` 或 reset |
 | 已实现：SCHED 寄存器写非法地址 | `QueenSchedCtrl` 地址判定 | per-lane `wrErr` pulse → `fault{kind=1,endpoint=SCHED,code=0}` | 该写被丢弃 | 软件写 SCHED `0x00` 或 reset |
 | 已实现：QRD 读非法地址 | 设备或 SCHED 前端返回 `resp.err=1` | 以 `asyncRd` 写回 `data=0xdeadbeef`，同时记 fault `{kind=4, endpoint=读来源, code=0}`；不产生 trap | 该读写回哨兵值（`rd=x0` 除外）；不影响其它在途读的顺序 | 软件读 SCHED `FAULT_*` 处理 |
-| 已实现：`SIGNAL_TIMELINE` 显式回退 | SCHED 执行期 signed 距离为负 | `fault{kind=2,endpoint=SCHED,code=timeline ID}` | 抑制该次赋值，同拍硬件自增仍生效 | 软件写 SCHED `0x00` 或 reset |
-| 已实现：polling/atomic 地址未对齐 | SCHED 执行期 `rs1[1:0] != 0` | `fault{kind=3,endpoint=SCHED,code=1}` | 不发内存请求，直接消费该命令 | 软件写 SCHED `0x00`、flush 或 reset |
-| 已实现：polling/atomic 总线错误 | AXI R/B 响应 `resp != OKAY` | `fault{kind=3,endpoint=SCHED,code=0}` | 不发布成功状态；在途事务按请求序退休 | 软件写 SCHED `0x00`、flush 或 reset |
-| 已实现：`POLL_EQ` 超时 | `POLL_TIMEOUT`（SCHED `0x03`，0=禁用）计数到 0 | `fault{kind=3,endpoint=SCHED,code=2}` + level `faultIrq` | 中止该命令并放行派发点；在途 READ 未回时等它回来才放行；超时后不再发 READ | 软件写 SCHED `0x00`、自行决定是否 flush、或 reset |
+| 已实现：`SIGNAL_TIMELINE` 显式回退、或同拍多路显式赋值同一条 timeline | 端点执行点/SCHED 执行期 signed 距离为负，或同拍两路以上显式赋值命中同一条 | `fault{kind=2,endpoint=SCHED,code=timeline ID}` | 抑制该次赋值，同拍硬件自增仍生效 | 软件写 SCHED `0x00` 或 reset |
+| 已实现：polling/atomic 地址未对齐 | 端点执行点执行期 `rs1[1:0] != 0` | `fault{kind=3,endpoint=发起端点(GEMM=0/DMA=1),code=1}` | 不发内存请求，直接消费该命令 | 软件写 SCHED `0x00`、flush 或 reset |
+| 已实现：polling/atomic 总线错误 | AXI R/B 响应 `resp != OKAY`，按 `pollOwner` 归属路由 | `fault{kind=3,endpoint=发起端点,code=0}` | 不发布成功状态；在途事务按请求序退休 | 软件写 SCHED `0x00`、flush 或 reset |
+| 已实现：`POLL_EQ` 超时 | 本队列 `POLL_TIMEOUT`（窗口 `0x301+0x10q`，0=禁用）计数到 0 | `fault{kind=3,endpoint=发起端点,code=2}` + level `faultIrq` | 中止该命令并放行本队列；在途 READ 未回时等它回来才放行；超时后不再发 READ | 软件写 SCHED `0x00`、自行决定是否 flush、或 reset |
 | 已实现：VPU completion 报错 | 在途工作 | 异步 fault（kind=0、endpoint=2）+ `irq` | 不自动冻结队列；是否 flush 由软件决定 | 软件写 SCHED `0x00`、flush 或 reset |
 | 已实现：指令队列访存总线错误 | 队列 `B`/`R` 响应 `resp != OKAY`（flush 期间吞掉的不报） | `fault{kind=5, endpoint=队列(GEMM=0/DMA=1), code=0}` | 该队列的已提交写指针不推进（写失败）或该项读回全 0（读失败）；其余在途事务照常收下 | 软件写 SCHED `0x00`、flush 或 reset |
 | 已实现：指令队列配置非法 | `Q_BASE_*` 低 6 位非 0、`Q_BASE_* + Q_CAP_* × 64` 越出 32 位地址空间，或 `Q_CAP_* > cmdRingDepth` | `fault{kind=5, endpoint=SCHED(3), code=1}`，只在 `cfgErr` **上升沿**报一次 | 该队列 `enabled=0`，所有该端点 lane 的 `ready` 拉低（CPU 一直等），已入队的项不再发 AW | 软件改回合法配置；写 SCHED `0x00` 清 fault |
+| 已实现：来源越权 | accept 时来源掩码 `SRC_ALLOW[source]` 未覆盖该端点、来源编号 `>= numSources`，或该端点 `Q_CAP_* = 0` | `fault{kind=5, endpoint=被拒端点(GEMM=0/DMA=1), code=2}` | 该 lane 照常 fire 但不入队、不动 openGroup；被丢弃的 `QRD` 按 dummy 分配并立即回 `0xdeadbeef` 退休，不报 `rdError` | 软件写 SCHED `0x00` 清 fault，并按需改 `SRC_ALLOW`/`Q_CAP_*` |
 | 已实现：`inst` 需要 `rs` 但 `rs.valid=0` | 无检测 | 无 | 该源填 0，指令继续派发 | 不适用 |
 | 已实现：`endpoint=2'b10`（VPU）误路由 | 前端 `trapCause` | 同步 trap cause 4（`endpoint`），该 lane 及其后 lane 不 fire | 指令不入队；Queen 无 VPU 队列，收下就永远没有消费者 | 随 CPU trap 处理 |
 
@@ -737,7 +780,7 @@ GEMM/DMA 侧从 `inst.fire` 到端点出口不再有固定拍数：取决于总�
 
 ### 10.2 优先级与恢复
 
-已实现语义：只保留**最新一条** fault 的 `{valid, kind, endpoint, code}`，后到错误覆盖先到错误；同拍多源按固定优先级取一条；`faultIrq` 为 level 且等于 valid，保持到软件写 SCHED `0x00`、flush 清状态或 reset，同拍新错误优先于清除。fault 不带 pc/sequence 归因——归因信息在 completion 的 trace 上下文里。fault 管理寄存器访问不受 endpoint WAIT/FENCE 阻塞（SCHED 与 GEMM/DMA 队列独立），但**会被未完成的 `POLL_EQ` 挡住**（它阻塞 SCHED 派发点）；这是「无 CPU 感知」的直接代价，硬件不加旁路，需要保证可清时配置 `POLL_TIMEOUT`。`error=1` 的 completion 不得携带有效目标，故失败工作不会发布 event/timeline 成功状态。
+已实现语义：只保留**最新一条** fault 的 `{valid, kind, endpoint, code}`，后到错误覆盖先到错误；同拍多源按固定优先级取一条；`faultIrq` 为 level 且等于 valid，保持到软件写 SCHED `0x00`、flush 清状态或 reset，同拍新错误优先于清除。fault 不带 pc/sequence 归因——归因信息在 completion 的 trace 上下文里。fault 管理寄存器访问不受任何端点的 `WAIT`/`FENCE`/`POLL_EQ` 阻塞：`POLL_EQ` 只钉住自己那条队列，SCHED 通路随时可写 `0x00` 清 fault。`error=1` 的 completion 不得携带有效目标，故失败工作不会发布 event/timeline 成功状态。
 
 写侧已 accept 的指令若在内存写阶段失败，CPU 侧 ROB 项早已退休，**只能靠 kind=5/code 0 中断恢复**：软件必须接受这条约定（见 `queenISA.md` 第 16 节），无法用同步 trap 精确归因到具体指令。队列 `cfgErr` 是电平，只在上升沿报一次，否则软件永远清不掉 fault。
 
@@ -793,6 +836,7 @@ GEMM/DMA 侧从 `inst.fire` 到端点出口不再有固定拍数：取决于总�
 | QRD 响应 FIFO | 3 个来源 × `qrdDepth` 深 × `(32 + 1)` bit | 编译期 |
 | QRD 准入余量位宽 | `log2Ceil(qrdDepth + 1)` bit，默认 5 | 编译期 |
 | 内存在途表容量 | `memInflightDepth` 笔，默认 8；每笔存 `{op, addr, operand, id, 已发通道标志, 待响应标志, data, err}` | 编译期 |
+| 端点同步执行点状态 | 每端点 1 套 poll 状态机（`pollBusy/pollWait/pollTimer/pollAddr/pollExp/timeoutCnt`）、本队列 `POLL_INTERVAL`/`POLL_TIMEOUT` 各 1 个 32-bit 寄存器、设备侧未应答 QRD 计数 | 编译期 |
 
 上述位宽为结构推导，未做综合，也不代表实际触发器/存储宏映射。
 
@@ -815,6 +859,7 @@ GEMM/DMA 侧从 `inst.fire` 到端点出口不再有固定拍数：取决于总�
 | QRD 写回率 | 1 条/周期 | 结构上限 | 只有表头可出队；`rd≠x0` 时还需 `asyncRd.fire` |
 | QRD 在途上限 | `qrdDepth`，默认 16 | 编译期 | 系统内 QRD 总数（已 accept 未执行 + 执行中 + 已应答未退休）；三个来源共享该上限；每个来源的响应 FIFO 深度也等于它，故准入预留后 `resp.ready` 恒 1 |
 | SCHED 寄存器写率 | ≤ `instructionLanes` 条/周期 | 结构上限 | 队头连续 QWR 切片一拍并行执行；QRD/SIGNAL/TRACE 各独占一拍 |
+| 端点同步执行点消费率 | 每端点 1 条控制命令/周期 | 结构上限 | `POLL_EQ` 在停等期间不前进；`ATOMIC_RMW` 与 `SIGNAL_*` 消费当拍即放行 |
 
 没有实测的功耗、面积或频率数据。本文不把结构推导当作 PPA 结论。
 
@@ -828,7 +873,8 @@ GEMM/DMA 侧从 `inst.fire` 到端点出口不再有固定拍数：取决于总�
 - 下游必须能整包接收 `Vec(L, Valid(QueenDsaCommand))`，不能按 lane 拆分后重新握手。
 - Queen、Scalar Core 与 DSA 必须同处一个时钟域，或由集成方在边界提供 CDC。
 - 系统内存从口必须满足：同 ID 响应按序返回、异 ID 可乱序；`W` 跟随 `AW` 顺序；`memDataBits` 位宽与 Queen 配置一致。队列流量用固定 ID `queueAxiId`，从口不得对同一 ID 做额外重排。
-- 软件必须在发某端点第一条指令之前用 `QWR1` 写好该端点的 `Q_BASE_*`/`Q_CAP_*`，否则该端点 lane 永远不 ready。
+- 软件必须在发某端点第一条指令之前用 `QWR1` 写好该端点的 `Q_BASE_*`/`Q_CAP_*`；未配置（`Q_CAP_* = 0`）时该端点指令会被**丢弃**并报 kind=5/code 2，而不是让 CPU 一直等 `ready`。
+- 上游必须随每条指令给出正确的 `source` 编号：越权 lane 照常 fire 但被丢弃，只报一条不带 pc 的 kind=5/code 2 fault，无法按指令归因。
 - 设备必须提供 `completion`（只有 valid，每端点每拍至多一条）与 `deviceIdle`；Queen 无条件接收 completion，设备不得等待 ready，也不得重复回传。
 - 设备必须在 `start` 当拍采样 `swTag` 与 `0x080/0x081` 信号目标，并随该次工作的 completion 原样回传；`error=1` 时不得携带有效目标。
 - 目标契约中，VPU 需自行实现其指令顺序、WAIT 阻塞、标量写回与完成中断；Queen 只提供同步资源查询与 fault 汇总。
@@ -842,11 +888,12 @@ GEMM/DMA 侧从 `inst.fire` 到端点出口不再有固定拍数：取决于总�
 3. Queen 在容量允许时拉高该 lane 的 `ready`，`fire` 即接受。
 4. 次一周期提供同一 lane 的 `rs1/rs2`。
 5. 包在次拍入队：GEMM/DMA lane 按端点掩码后各自打包成 64 字节队列项写进系统内存，SCHED lane 进 1 级片上暂存。
-6. 带 `RUN`/`QRD` 边界的项的写响应返回后，已提交写指针推进；读侧按序取回已提交段并整包交给端点控制器。
-7. 每端点 adapter 把整包展开为 native beat：纯写合并、`RUN` 独占；设备在 `RUN` beat 被接受时 dump 配置并采样上下文。
-8. 设备执行完毕后回传 completion，Queen 当拍应用 `hwSignal`（置位 event 或自增 timeline）、记录最新 fault，并在前端、队列、adapter 与设备都空闲时拉高 `idle`。
+6. 带 `RUN`/`QRD` 边界的项的写响应返回后，已提交写指针推进；读侧按序取回已提交段并整包交给本端点的同步执行点。
+7. 同步执行点按 lane 序消费 `POLL_EQ`/`ATOMIC_RMW`/`SIGNAL_*`（`POLL_EQ` 只钉本队列）并拦截 `0x300..0x3FF` 窗口访问，其余命令转交端点控制器与 adapter。
+8. 每端点 adapter 把整包展开为 native beat：纯写合并、`RUN` 独占；设备在 `RUN` beat 被接受时 dump 配置并采样上下文。
+9. 设备执行完毕后回传 completion，Queen 当拍应用 `hwSignal`（置位 event 或自增 timeline）、记录最新 fault，并在前端、队列、执行点、adapter 与设备都空闲时拉高 `idle`。
 
-SCHED 侧 QWR/QRD 寄存器访问、polling/atomic 与 CPU 经 `QRD` 读同步状态/fault 均已落地；此后仍待定的只有 trace 记录流的下游归档。
+SCHED 侧 QWR/QRD 寄存器访问、两条队列各自的 polling/atomic 与 CPU 经 `QRD` 读同步状态/fault 均已落地；此后仍待定的只有 trace 记录流的下游归档。
 
 ### 13.3 使用示例
 
@@ -875,27 +922,27 @@ cycle 1: rs1(0).valid=1, rs2(0).valid=1 → 打包进 GEMM 队列的待发项缓
 | 容量按整包计 | 一个包无论含 1 条还是 4 条指令，在每条被命中的端点内存队列中各占一个 64 字节项；SCHED lane 另占暂存 | 上层评估吞吐时按项而非按指令计容量 | 8.1、12.1 |
 | 内存队列容量不共享 | GEMM/DMA 各有自己的内存区与 `Q_CAP_*` 项，单侧长期不消费只耗尽自己的队列并反压该端点的入口 lane，不阻塞另一侧；代价是单端点突发无法借用对侧容量 | 上层需保证两侧消费者都持续前进，并按端点分别评估容量 | 5.2、A.1.1 |
 | 队列项必须以边界收尾 | 只有含 `RUN`（`funct3=3 && cmd=9`）或 `QRD`（`funct3=2`）lane 的项才提交；无边界项永远不取指 | 软件每组配置写必须以 `RUN` 或 `QRD` 结尾；否则这批写会停在内存里 | 5.2、9.3 |
-| 队列必须先配置后使用 | 复位后 `Q_CAP_* = 0`，队列禁用，该端点 lane `ready` 恒 0；配置写走 SCHED 通路，与队列指令之间无顺序保证 | 软件必须在发该端点第一条指令之前写好 `Q_BASE_*`/`Q_CAP_*`；运行中改配置需自行保证队列已空 | 8.2、8.3.1 |
-| `Q_CAP_* = 0` 不报越权 | 计划中的 `SRC_ALLOW` 越权检测（kind=5/code 2）暂缓：`QueenConfig` 无 `numSources`、`QueenIssue` 无 `source` 字段 | 当前只有「不准入」语义，没有「丢弃并报 fault」；软件不得依赖越权 fault | 8.3.1、计划文档 §5.4 阶段 F |
+| 队列必须先配置后使用 | 复位后 `Q_CAP_* = 0`，队列禁用，该端点指令按来源越权丢弃并报 kind=5/code 2；配置写走 SCHED 通路，与队列指令之间无顺序保证 | 软件必须在发该端点第一条指令之前写好 `Q_BASE_*`/`Q_CAP_*`；运行中改配置需自行保证队列已空 | 8.2、8.3.1 |
+| 越权只报一条 fault、不带 pc | 越权 lane 照常 fire 后直接丢弃，上报只有 `{kind=5, endpoint, code=2}`，无法定位到具体指令；被丢弃的 `QRD` 立即回 `0xdeadbeef` 且不报 `rdError` | 软件靠 `SRC_ALLOW`/`Q_CAP_*` 自行保证不越权，fault 只用于发现配置错误；发起方必须能接受写回哨兵值 | 5.1、8.3.1、10.1 |
 | 队列 ID 固定 | 队列写与取指共用 ID `queueAxiId`，段内不逐项唯一；响应靠发出序 FIFO 配对 | 从口不得对同一 ID 重排；`memInflightDepth` 变化时 ID 段随之变化 | 5.9、8.1 |
 | poll/atomic 严格优先 | `QueenMemArbiter` 里 `QueenMemMaster` 优先于两条队列，**无硬件保底**（D-21）；一条长 `POLL_EQ` 可以压住队列取指 | 软件保证 `POLL_INTERVAL` 下限，见 `queenISA.md` | 5.9、接口 8 |
 | SCHED 暂存深度固定 1 | 连续 SCHED 指令最快 1 条/2 周期；暂存不缓存、不重排，下游不 ready 时 SCHED lane 整体停住 | 需要更高 SCHED 吞吐时合并指令或改用硬件信号源，不要加深暂存 | 5.1、12.2 |
 | 无效 lane payload 清零 | 空 lane 的 `inst=0`、`rs=0`；`inst[31:30]=2'b00` 看起来像 GEMM | 消费方必须先看 `Valid` 再解释 payload | 7.2 |
 | 次拍 `rs` 不可暂停 | `rs` 只有一拍窗口，缺失即填 0；上游不能反压 | CPU 必须保证时序 | 5.1 |
 | 入口不缓存未 fire 指令 | Queen 只锁存已 fire 的指令，`valid && !ready` 的指令由上游保持 | 上游需自带发射缓冲或 stall | 9.3 |
-| adapter 只支持 QWR/QRD/RUN | `FENCE/WAIT/TRACE` 由端点控制器在 adapter 之前消费，`POLL_EQ/ATOMIC_RMW/FLUSH` 由 SCHED 控制器消费；其它编码到达 adapter 会停等并触发仿真断言 | 上游不得把 polling/atomic/flush 送到 GEMM/DMA 端点（前端已按 endpoint 规则报非法） | 5.5、5.6 |
+| adapter 只支持 QWR/QRD/RUN | `FENCE/WAIT/TRACE` 由端点控制器在 adapter 之前消费，`POLL_EQ/ATOMIC_RMW/SIGNAL_*` 由端点同步执行点消费、`FLUSH` 由 SCHED 控制器消费；其它编码到达 adapter 会停等并触发仿真断言 | 上游不得把 `FLUSH` 送到 GEMM/DMA 端点（前端已按 endpoint 规则报非法） | 5.5、5.6 |
 | 每个 RUN 多占一个 beat | `QCTRL`/`QRD` 独占 beat，`[W,W,W,RUN]` 需 2 拍而非 1 拍 | 换来单一 ready 与设备侧免处理同 beat 快照；写与启动分离是有意取舍 | 5.5、接口 5.2 |
 | 无 trace 管理 | `TRACE_TAG` 已在派发口吐出记录、completion 的 `swTag/hwTag` 已原样回到 Queen，但两者都不消费：记录流下游协议、格式与存储都未定；Queen 不做任务回收，也不维护 tag→sequence 映射 | 需要命令级归因时只能看波形或设备侧 trace；trace 管理落地前不得假设 Queen 会归档 | 5.6、接口 5.4、6.2 |
 | DMA 设备侧契约未对齐 | 现有 `FbRegIf` 的 START 在 credit 不足/队满时回 err 而非反压，写也占 resp 通道且 `cmd.ready` 取 `resp.ready`（写被读反压），无 completion 流外露、无信号目标寄存器、无 `swTag` 通路；其双 bank 不继承旧值，要求每条命令全量配置 | 设备侧按接口文档第 13/14 章补齐或改用 `QueenDsaRegIf` 前 DMA 端到端不可用；软件对 DMA 须全量配置 | 接口 13、14 |
 | 出口读口常开 | GEMM/DMA 的 FIFO 每拍都发读（地址前瞻），读使能无法门控，动态功耗高于门控读的实现；换来零额外出口寄存与 N+2 的出口延迟。下游必须能消费整包，否则出口停住并反压入口 | 下游需具备整包接收能力；功耗敏感场景需评估常开读口的代价 | 5.2、A.1.1、A.1.2 |
 | GEMM 真实设备尚未接入 | 配置与完成通路已用 `QueenDsaRegIf` + 假 DSA 整条闭环验证，但 `WorkerBeeRegIf` 未迁移：缺 hwSignal 寄存器与回传、缺 `swTag`，且 `QueenNativeCmd` 到 `WorkerBeeCmd` 的映射、上下文采样与 completion 生成尚无 RTL | 接真实 WorkerBee 前 GEMM 执行端到端不可用；`cfgCredit` 需作为 `RUN` beat 的 ready 来源，写必须脱离 resp 反压，并须在 `start` 当拍采样上下文 | 5.6、接口 13、14 |
 | GEMM 设备侧 ready 违反 13.6 | `WorkerBeeRegIf` 的 `cmd.ready` 含 `acceptBatch = !readPending && !respPending`，任何未取走的回执（含写回执）会反压包括 `WRITE` 在内的所有命令；且写也占 resp 通道 | 契约要求纯写 beat 的 ready 恒 1、写不占 resp；设备侧需拆开或改用 `QueenDsaRegIf`，否则读响应阻塞会连带停住配置写 | 接口 13.6、14 |
-| 顶层到恢复闭环为止 | `QueenTop` 已含端点控制器、SCHED 同步执行与寄存器前端、completion 接收（含 VPU）、三源同步资源、五类 fault、多层 idle、QRD 在途表/顺序写回、polling/atomic 内存主接口与 flush 恢复；仍不含 trace 管理与真实设备侧命令映射 | 端到端可观测到 `RUN→completion→event→WAIT 解阻塞`、`QRD→asyncRd` 与 `flush→dummy 写回→状态清零`；软件可读写同步状态与 fault 记录 | 4.1、6.2 |
-| `POLL_EQ` 挡住 fault 清除 | `POLL_EQ` 阻塞 SCHED 派发点，排在其后的 `QWR 0x00` 一起被挡住 | 这是「无 CPU 可见完成通知」的直接代价，硬件不加旁路；需要保证可清时配置 `POLL_TIMEOUT`（`0x03`），超时中止后派发点放行 | 5.7、10.2 |
+| 顶层到恢复闭环为止 | `QueenTop` 已含端点同步执行点、端点控制器、SCHED 同步执行与寄存器前端、completion 接收（含 VPU）、五源同步资源、五类 fault、多层 idle、QRD 在途表/顺序写回、polling/atomic 内存主接口与 flush 恢复；仍不含 trace 管理与真实设备侧命令映射 | 端到端可观测到 `RUN→completion→event→WAIT 解阻塞`、`QRD→asyncRd` 与 `flush→dummy 写回→状态清零`；软件可读写同步状态与 fault 记录 | 4.1、6.2 |
+| `0x300..0x3FF` 由 Queen 队列侧占用 | 该地址段的 `QWR1`/`QRD` 在队列读侧被拦截、不转发给设备；设备若自己占用该段，Queen 窗口访问与设备访问会指向不同语义 | 设备侧寄存器排布不得使用 `0x300..0x3FF`；软件写该段时按 8.3.2 的窗口语义理解 | 8.3.2、6.4 |
 | 内存响应顺序 | `QueenMemMaster` 按 ID 把响应归回在途槽位，再按请求序退休 | 集成方只需满足 AXI 的「同 ID 按序返回、异 ID 可乱序」；违反会把结果配错比较器 | 5.9、接口 8 |
 | flush 期间 CPU 仍可发指令 | flush 对 CPU 是异步的（可能由中断触发），接受并丢弃保证 QRD 立刻回 dummy 不挂死；但静默窗要求连续 `flushQuietCycles` 拍无新指令 | 持续不间断发射会让 flush 永不完成；软件最终必须安静下来。`flushReq` 是 sys 级广播，Queen 在整个 req 有效期间都停在 flush 态 | 5.9、ISA 6.5 |
-| `POLL_EQ` 停等而非流水 | 任一时刻至多一笔 READ 在途，且它在途时不允许再发任何事务（atomic 也发不出） | 因此不存在「多笔 polling 读在途、其中一笔命中、其余要 drop」的场景；8 个在途槽只由 `ATOMIC_RMW` 使用。要流水化 polling 需另加丢弃语义 | 5.7、5.9 |
-| `IDLE` 寄存器不含在途读 | 读 `IDLE` 的那条 QRD 自身若计入就永远读回 0，故该寄存器只看派发通路；顶层 `idle` 端口才含在途读表、内存主接口与 flush 控制器 | 软件用 `IDLE` 判断异步工作是否排空，不要用顶层 `idle` 的口径去期待读回 1 | 8.3.1、5.9 |
+| `POLL_EQ` 停等而非流水 | 每个端点执行点在 `POLL_EQ` 停等期间至多一笔 READ 在途，且它在途时本执行点不再发任何事务（atomic 也发不出） | 因此不存在「多笔 polling 读在途、其中一笔命中、其余要 drop」的场景；`memInflightDepth` 个在途槽只由 `ATOMIC_RMW` 使用。要流水化 polling 需另加丢弃语义 | 5.7、5.9 |
+| `IDLE` 寄存器已删除 | SCHED 不再提供可读的 idle 寄存器（`0x6C` 读回 `err=1`/`data=0`）；顶层 `idle` 端口口径含在途读表、内存主接口与 flush 控制器，只对硬件可见 | 软件判断异步工作是否排空改用设备中断或 flush 的 `flushAck` | 8.3.1、5.9 |
 | 单时钟域假设 | 没有内部 CDC；completion 与 fault 的跨域责任在集成方 | 跨域集成必须提供 CDC | 9.1 |
 
 ### 14.2 不支持能力与待确认事项
@@ -974,7 +1021,7 @@ V2 已删除四来源通知计数：设备工作完成由设备自己的中断�
 wait 满足  <=>  (int32_t)(completed[id] - targetSequence) >= 0
 ```
 
-`completed[id]` 由两条路径推进：软件 `SIGNAL_TIMELINE`（自增或赋值）与硬件完成源（每个携带该 timeline 目标的 RUN 完成时 +1）。同一时钟沿上，软件自增与 k 个硬件源自增可以叠加，结果为 `+1+k`；软件显式赋值同拍优先于硬件自增，但软件协议禁止对同一 timeline 混用两者。显式赋值若相对当前值 signed 距离为负则被抑制，并报 fault(kind=2, code=timeline ID)，同拍硬件自增仍生效。
+`completed[id]` 由两条路径推进：软件 `SIGNAL_TIMELINE`（自增或赋值，endpoint 可为 GEMM/DMA/SCHED）与硬件完成源（每个携带该 timeline 目标的 RUN 完成时 +1）。同一时钟沿上，三路软件自增与 k 个硬件源自增可以叠加，结果为 `+1×n+k`；软件显式赋值同拍优先于硬件自增，但软件协议禁止对同一 timeline 混用两者。显式赋值若相对当前值 signed 距离为负、或同拍两路以上显式赋值命中同一条 timeline，则该次赋值被抑制并报 fault(kind=2, endpoint=SCHED, code=timeline ID)，同拍硬件自增仍生效。
 
 #### A.1.5 event 置位
 
@@ -983,7 +1030,7 @@ setMask  = softwareSetMask | hardwareMask
 event[g] = (event[g] | setMask)            // 软件清除按同一提交点的规则另行清除
 ```
 
-软件 `SIGNAL_EVENT` 按 `inst[25]` 置位或清除；硬件完成源只能置位。同一周期多个置位来源作用于同一 bit 时取或，不清除其它 bit。**同一 bit 上软件清除与任一置位同拍时置位优先**（逐位）：`events(g) := (events(g) & ~swClr) | hwSet | swSet`。
+软件 `SIGNAL_EVENT` 按 `inst[25]` 置位或清除（endpoint 可为 GEMM/DMA/SCHED，三路同拍按位或）；硬件完成源只能置位；事件区总线从口（`QueenEventSlave`）也只能置位。同一周期多个置位来源作用于同一 bit 时取或，不清除其它 bit。**同一 bit 上软件清除与任一置位同拍时置位优先**（逐位）：`events(g) := (events(g) & ~swClr) | hwSet | swSet | remoteSet`。
 
 ### A.2 发布前检查
 

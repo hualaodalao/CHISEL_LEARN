@@ -143,6 +143,14 @@ private class QueenConfigPathDut(cfg: QueenConfig, rcfg: QueenDsaRegIfConfig,
     gemmDev.io.hwTag := io.gemmHwTag
     dmaDev.io.hwTag := io.dmaHwTag
     top.io.vpuCompletion <> io.vpuCompletion
+    // 事件区从口在本闭环里不接外部主机：恒空闲。
+    top.io.eventApb.PSEL := 0.U
+    top.io.eventApb.PENABLE := false.B
+    top.io.eventApb.PWRITE := false.B
+    top.io.eventApb.PADDR := 0.U
+    top.io.eventApb.PWDATA := 0.U
+    top.io.eventApb.PSTRB := 0.U
+    top.io.eventApb.PPROT := 0.U
     top.io.gemmWrErr := gemmReg.io.wrErr
     top.io.dmaWrErr := dmaReg.io.wrErr
 
@@ -297,7 +305,10 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
         private val mem = mutable.Map.empty[BigInt, BigInt]
         private val slave = new AxiSlave(dut.io.memAxi, mem)
 
-        dut.io.inst.foreach { p => p.valid.poke(false.B); p.bits.inst.poke(0.U); p.bits.pc.poke(0.U) }
+        dut.io.inst.foreach { p =>
+            p.valid.poke(false.B); p.bits.inst.poke(0.U); p.bits.pc.poke(0.U)
+            p.bits.source.poke(0.U)
+        }
         dut.io.regRead.foreach { p => p.valid.poke(false.B); p.bits.poke(0.U) }
         dut.io.gemmStartReady.poke(true.B)
         dut.io.dmaStartReady.poke(true.B)
@@ -338,6 +349,7 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
                     dut.io.inst(i).valid.poke(c.nonEmpty.B)
                     dut.io.inst(i).bits.inst.poke(c.map(_.inst).getOrElse(BigInt(0)).U)
                     dut.io.inst(i).bits.pc.poke(c.map(_.pc).getOrElse(BigInt(0)).U)
+                    dut.io.inst(i).bits.source.poke(0.U)
                 }
                 dut.io.trap.valid.expect(false.B)
                 accepted = Vector.tabulate(lanes) { i =>
@@ -682,7 +694,8 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
     it should "return err with a sentinel writeback for a read outside the device register window" in {
         simulate(new QueenConfigPathDut(cfg, rcfg)) { dut =>
             val d = new Driver(dut)
-            d.offer(0 -> qrd(Gemm, 0x300, 5, pc = 0xd00))
+            // 0x300..0x3FF 已由 Queen 自己的端点窗口接管；0x320 是留给循环参数的保留段，Queen 直接回 err。
+            d.offer(0 -> qrd(Gemm, 0x320, 5, pc = 0xd00))
             d.settle()
             d.asyncWrites shouldBe Vector((5, BigInt("deadbeef", 16)))
             dut.io.faultValid.expect(true.B)

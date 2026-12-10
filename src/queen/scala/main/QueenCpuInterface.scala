@@ -4,6 +4,8 @@ import chisel3.util._
 class QueenIssue(val cfg: QueenConfig) extends Bundle {
     val pc = UInt(cfg.pcWidth.W)
     val inst = UInt(32.W)
+    // 发起本条指令的来源编号，越权判定按它查 SRC_ALLOW。
+    val source = UInt(cfg.sourceWidth.W)
 }
 
 class QueenTrap(val cfg: QueenConfig) extends Bundle {

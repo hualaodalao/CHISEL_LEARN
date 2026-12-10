@@ -14,7 +14,7 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
 
     private case class Command(inst: BigInt, rs1: BigInt = 0, rs2: BigInt = 0,
                                rs1Valid: Boolean = false, rs2Valid: Boolean = false,
-                               pc: BigInt = 0) {
+                               pc: BigInt = 0, source: Int = 0) {
         def endpoint: Int = ((inst >> 30) & 3).toInt
         def payload: (BigInt, BigInt, BigInt) =
             (inst, if (rs1Valid) rs1 else BigInt(0), if (rs2Valid) rs2 else BigInt(0))
@@ -69,8 +69,8 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
         val aux = ((inst >> 7) & 31).toInt
         val bit25 = ((inst >> 25) & 1).toInt
         val isCtrl = funct3 == 3
-        val schedOnly = Set(3, 4, 6, 8, 10).contains(cmd)
-        val gemmDmaOnly = Set(0, 9).contains(cmd)
+        val schedOnly = Set(10).contains(cmd)
+        val gemmDmaOnly = Set(0, 6, 8, 9).contains(cmd)
         val noSched = Set(1, 2).contains(cmd)
         val auxZero = Set(0, 5, 6, 9, 10).contains(cmd)
         val auxHiZero = Set(2, 3).contains(cmd)
@@ -182,7 +182,8 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
         private val ports = Vector(dut.io.gemm, dut.io.dma, dut.io.scheduler)
         private val endpoints = Vector(0, 1, 3)
         val base = Vector(BigInt(0x10000), BigInt(0x20000))
-        var cap = cfg.cmdRingDepth
+        var cap = Vector(cfg.cmdRingDepth, cfg.cmdRingDepth)
+        var srcAllow = Vector.fill(cfg.numSources)(BigInt(3))
         val mem = mutable.Map.empty[BigInt, BigInt]
         val slaves = Vector(new AxiSlave(dut.io.gemmAxi, cfg, mem),
             new AxiSlave(dut.io.dmaAxi, cfg, mem))
@@ -197,6 +198,7 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
         var fired = Vector.fill(3)(Vector.empty[Vector[Option[Command]]])
         var lastPresented = Vector.fill(3)(false)
         var acceptedCount = 0
+        var droppedCount = 0
         var outputCount = 0
         var trapCount = 0
         var qrdUsed = 0
@@ -207,21 +209,23 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
 
         dut.io.inst.foreach { p =>
             p.valid.poke(false.B); p.bits.inst.poke(0.U); p.bits.pc.poke(0.U)
+            p.bits.source.poke(0.U)
         }
         dut.io.regRead.foreach { p => p.valid.poke(false.B); p.bits.poke(0.U) }
         dut.io.qrdUsed.poke(0.U)
         dut.io.flushing.poke(false.B)
         for (i <- 0 until 2) {
             dut.io.qBase(i).poke(base(i).U)
-            dut.io.qCap(i).poke(cap.U)
+            dut.io.qCap(i).poke(cap(i).U)
         }
+        for (s <- 0 until cfg.numSources) dut.io.srcAllow(s).poke(srcAllow(s).U)
         ports.foreach(_.ready.poke(false.B))
         slaves.foreach(_.init())
         dut.reset.poke(true.B)
         dut.clock.step(2)
         dut.reset.poke(false.B)
 
-        def setCap(): Unit = for (i <- 0 until 2) dut.io.qCap(i).poke(cap.U)
+        def setCap(): Unit = for (i <- 0 until 2) dut.io.qCap(i).poke(cap(i).U)
 
         private def maskOf(packet: Vector[Option[Command]], e: Int): Vector[Option[Command]] =
             packet.map(_.filter(_.endpoint == endpoints(e)))
@@ -250,11 +254,14 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
                 dut.io.inst(i).valid.poke(offered(i).nonEmpty.B)
                 dut.io.inst(i).bits.inst.poke(offered(i).map(_.inst).getOrElse(BigInt(0)).U)
                 dut.io.inst(i).bits.pc.poke(offered(i).map(_.pc).getOrElse(BigInt(0)).U)
+                dut.io.inst(i).bits.source.poke(offered(i).map(_.source).getOrElse(0).U)
                 dut.io.regRead(2 * i).valid.poke(pending(i).exists(_.rs1Valid).B)
                 dut.io.regRead(2 * i).bits.poke(pending(i).map(_.rs1).getOrElse(BigInt(0)).U)
                 dut.io.regRead(2 * i + 1).valid.poke(pending(i).exists(_.rs2Valid).B)
                 dut.io.regRead(2 * i + 1).bits.poke(pending(i).map(_.rs2).getOrElse(BigInt(0)).U)
             }
+            for (s <- 0 until cfg.numSources) dut.io.srcAllow(s).poke(srcAllow(s).U)
+            for (q <- 0 until 2) dut.io.qCap(q).poke(cap(q).U)
             ports.zip(ready).foreach { case (port, value) => port.ready.poke(value.B) }
             dut.io.qrdUsed.poke(qrdUsed.U)
             slaves.foreach(_.pre())
@@ -296,6 +303,7 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
             // Legality and openGroup fold in lane order, exactly like the RTL chain.
             val causes = Array.fill(cfg.instructionLanes)(QueenTrapCause.none)
             val accepted = Array.fill(cfg.instructionLanes)(false)
+            val deniedArr = Array.fill(cfg.instructionLanes)(false)
             var gOpen = gemmOpen
             var dOpen = dmaOpen
             var qrdCnt = 0
@@ -307,15 +315,24 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
                 val blocked = (0 to i).exists(j => offered(j).nonEmpty && causes(j) != 0)
                 val isQrd = offered(i).exists(c => ((c.inst >> 12) & 7).toInt == 2)
                 val qrdRoom = qrdUsed + qrdCnt + (if (isQrd) 1 else 0) <= cfg.qrdDepth
+                val deny = offered(i).exists { c =>
+                    val allow = srcAllow.lift(c.source).getOrElse(BigInt(0))
+                    c.endpoint match {
+                        case 0 => (allow & 1) == 0 || cap(0) == 0
+                        case 1 => (allow & 2) == 0 || cap(1) == 0
+                        case _ => false
+                    }
+                }
+                deniedArr(i) = deny
                 // 队列准入受 itemQ 深度与容量限制，由 DUT 决定；这里只钉住非法/阻塞/QRD 上限。
                 val canAccept = offered(i).nonEmpty && !blocked && (!isQrd || qrdRoom) &&
-                    (offered(i).get.endpoint match {
+                    (deny || (offered(i).get.endpoint match {
                         case 3 => schedReady
                         case 2 => false
                         case _ => true
-                    })
+                    }))
                 val fire = canAccept && dut.io.inst(i).ready.peek().litToBoolean
-                withClue(s"cycle=$cycleNo lane=$i cause=${causes(i)} blocked=$blocked ") {
+                withClue(s"cycle=$cycleNo lane=$i cause=${causes(i)} blocked=$blocked deny=$deny ") {
                     if (offered(i).nonEmpty && !canAccept) dut.io.inst(i).ready.expect(false.B)
                     dut.io.qrdAlloc(i).valid.expect((fire && isQrd).B)
                 }
@@ -325,10 +342,10 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
                     val funct3 = ((c.inst >> 12) & 7).toInt
                     val isQwrInst = funct3 == 0 || funct3 == 1
                     val isRun = funct3 == 3 && ((c.inst >> 26) & 15).toInt == 9
-                    if (c.endpoint == 0) {
+                    if (c.endpoint == 0 && !deny) {
                         gOpen = if (isQwrInst) true else if (isRun) false else gOpen
                     }
-                    if (c.endpoint == 1) {
+                    if (c.endpoint == 1 && !deny) {
                         dOpen = if (isQwrInst) true else if (isRun) false else dOpen
                     }
                     if (isQrd) {
@@ -338,13 +355,21 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
                         val act = (dut.io.qrdAlloc(i).bits.pc.peek().litValue,
                             dut.io.qrdAlloc(i).bits.rdIndex.peek().litValue.toInt,
                             dut.io.qrdAlloc(i).bits.source.peek().litValue.toInt)
-                        withClue(s"cycle=$cycleNo lane=$i qrdAlloc ") { act shouldBe exp }
+                        withClue(s"cycle=$cycleNo lane=$i qrdAlloc ") {
+                            act shouldBe exp
+                            dut.io.qrdAlloc(i).bits.dummy.expect(deny.B)
+                        }
                         allocs = allocs :+ exp
                     }
                 }
             }
             gemmOpen = gOpen
             dmaOpen = dOpen
+            for (k <- 0 until 2) {
+                val exp = (0 until cfg.instructionLanes).exists(i =>
+                    accepted(i) && deniedArr(i) && offered(i).exists(_.endpoint == k))
+                withClue(s"cycle=$cycleNo srcFault=$k ") { dut.io.srcFault(k).expect(exp.B) }
+            }
 
             val firstIllegal = (0 until cfg.instructionLanes).find(i =>
                 offered(i).nonEmpty && causes(i) != 0)
@@ -376,10 +401,14 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
             sched.size should be <= 1
             for (e <- 0 until 2) {
                 withClue(s"cycle=$cycleNo queue=$e ") {
-                    (expect(e).size - deqIdx(e)) should be <= cap
+                    (expect(e).size - deqIdx(e)) should be <= cap(e)
                 }
             }
-            pending = offered.zip(accepted).map { case (command, fire) => if (fire) command else None }
+            // 越权 lane 被 accept 但直接丢弃，不进 pending，因而也不会入队。
+            droppedCount += (0 until cfg.instructionLanes).count(i => accepted(i) && deniedArr(i))
+            pending = offered.zip(accepted).zipWithIndex.map { case ((command, fire), i) =>
+                if (fire && !deniedArr(i)) command else None
+            }
             acceptedCount += accepted.count(identity)
             slaves.foreach(_.post())
             dut.clock.step()
@@ -403,7 +432,7 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
             withClue("idle 应覆盖在途写与在途读 ") {
                 dut.io.idle.peek().litToBoolean shouldBe true
             }
-            outputCount shouldBe acceptedCount
+            outputCount shouldBe acceptedCount - droppedCount
         }
 
         /** 队列准入不保证一拍收下，反复提供同一个包直到被接受。 */
@@ -492,7 +521,7 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
         val cfg = QueenConfig(cmdRingDepth = 4)
         simulate(new QueenDsaDecoder(cfg)) { dut =>
             val d = new Driver(dut, cfg)
-            d.cap = 2
+            d.cap = Vector(2, 2)
             d.setCap()
             var blocked = false
             var n = 0
@@ -565,8 +594,8 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
             control(3, 3, rs1 = 2222, aux = 3),
             control(3, 4, rs1 = 0x88, aux = 5, bit25 = 1),
             control(0, 5, rs1 = 0x12345678),
-            control(3, 6, rs1 = 0x1000, rs2 = 0x87654321L, hasRs2 = true),
-            control(3, 8, rs1 = 0x2000, rs2 = 0x42, aux = 2, hasRs2 = true),
+            control(0, 6, rs1 = 0x1000, rs2 = 0x87654321L, hasRs2 = true),
+            control(1, 8, rs1 = 0x2000, rs2 = 0x42, aux = 2, hasRs2 = true),
             write2(0, 100).copy(rs1Valid = false, rs2Valid = false),
             control(3, 5, rs1 = 0x99),
             control(1, 2, rs1 = 7, aux = 1)
@@ -628,10 +657,8 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
             Command(qctrl(3, 0)),
             Command(qctrl(3, 1)),
             Command(qctrl(3, 2)),
-            Command(qctrl(0, 3)),
-            Command(qctrl(1, 4)),
-            Command(qctrl(0, 6)),
-            Command(qctrl(1, 8)),
+            Command(qctrl(3, 6)),
+            Command(qctrl(3, 8)),
             Command(qctrl(3, 9)),
             Command(qctrl(0, 5, bit25 = 1)),
             Command(qctrl(3, 3, bit25 = 1)),
@@ -697,7 +724,7 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
             val cfg = QueenConfig(instructionLanes = lanes, cmdRingDepth = depth)
             simulate(new QueenDsaDecoder(cfg)) { dut =>
                 val d = new Driver(dut, cfg)
-                d.cap = depth
+                d.cap = Vector(depth, depth)
                 d.setCap()
                 val rng = new Random(100 + depth + lanes)
                 var tag = 1000
@@ -778,5 +805,69 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
 
     it should "reject a QRD table shallower than one entry" in {
         an[IllegalArgumentException] should be thrownBy QueenConfig(qrdDepth = 0)
+    }
+
+    it should "drop lanes whose source mask forbids the endpoint and raise srcFault" in {
+        val cfg = QueenConfig(numSources = 2)
+        simulate(new QueenDsaDecoder(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            d.srcAllow = Vector(BigInt(1), BigInt(2))
+            // 来源 0 只许 GEMM，来源 1 只许 DMA；越权 lane 照常 accept 但不入队。
+            d.cycle(d.offer(0 -> write2(0, 1), 1 -> write2(1, 2),
+                2 -> write2(0, 3).copy(source = 1), 3 -> run(0)),
+                Vector(true, true, true)) shouldBe Vector(true, true, true, true)
+            d.droppedCount shouldBe 2
+            d.drain()
+            d.fired(0).map(_.flatten.size) shouldBe Vector(2)
+            d.fired(1) shouldBe empty
+        }
+    }
+
+    it should "treat a zero-capacity queue as a source violation" in {
+        val cfg = QueenConfig()
+        simulate(new QueenDsaDecoder(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            d.cap = Vector(0, cfg.cmdRingDepth)
+            d.cycle(d.offer(0 -> write2(0, 1), 1 -> write2(1, 2), 2 -> run(1)),
+                Vector(true, true, true)) shouldBe Vector(true, true, true, false)
+            d.droppedCount shouldBe 1
+            // 被丢弃的 QWR 没有开组，同端点的 RUN 只能按空组被拦下。
+            d.cycle(d.offer(0 -> run(0)), Vector(true, true, true)) shouldBe
+                Vector(false, false, false, false)
+            d.trapCount shouldBe 1
+            d.drain()
+            d.fired(0) shouldBe empty
+            d.fired(1).map(_.flatten.size) shouldBe Vector(2)
+        }
+    }
+
+    it should "answer a denied QRD with a dummy allocation" in {
+        val cfg = QueenConfig(numSources = 2)
+        simulate(new QueenDsaDecoder(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            d.srcAllow = Vector(BigInt(2), BigInt(2))
+            d.cycle(d.offer(0 -> readCmd(0, 0x10, 3, 0x300).copy(source = 1)),
+                Vector(true, true, true)) shouldBe Vector(true, false, false, false)
+            d.allocs shouldBe Vector((BigInt(0x300), 3, 0))
+            d.droppedCount shouldBe 1
+            // 被丢弃的 lane 仍占着 pending 一拍，多走一拍才看得到 idle。
+            d.cycle(d.empty, Vector(true, true, true))
+            d.drain()
+            d.fired(0) shouldBe empty
+        }
+    }
+
+    it should "deny a source id outside the configured source count" in {
+        val cfg = QueenConfig(numSources = 3)
+        simulate(new QueenDsaDecoder(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            // 3 个来源只需 2 位编号，source=3 越界，按全 0 掩码处理。
+            d.cycle(d.offer(0 -> write2(0, 1).copy(source = 3),
+                1 -> write2(0, 2).copy(source = 2), 2 -> run(0).copy(source = 2)),
+                Vector(true, true, true)) shouldBe Vector(true, true, true, false)
+            d.droppedCount shouldBe 1
+            d.drain()
+            d.fired(0).map(_.flatten.size) shouldBe Vector(2)
+        }
     }
 }
