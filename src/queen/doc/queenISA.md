@@ -72,27 +72,31 @@ VPU 不归 Scheduler 调度或管理。Scheduler 只调度 GEMM 和 DMA，并提
 
 ### 2.4 GEMM/DMA 内存队列的软件约定
 
-GEMM/DMA 两条端点队列是**内存队列**：CPU 发出的指令先写进软件指定的内存环，再由队列读侧取回并派发给设备。软件必须遵守下面几条约定。
+GEMM/DMA 两条端点队列是**内存队列**：CPU 发出的指令先写进软件指定的内存环，再由队列读侧取回并派发给设备。环上以 **32 字节的包**为单位，一包最多装 5 条指令（16 bit 包头 + 240 bit 载荷，槽宽 80 或 48 bit），包内布局由硬件负责，软件不构造也不解析。软件必须遵守下面几条约定。
 
 **配置先行**（寄存器映射见 `queenHarewareInterface.md` 第 15 章）：
 
 | 地址 | 名称 | 读写 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `0x70` | `Q_BASE_GEMM` | RW | 队列基址（字节），低 6 位必须为 0（64 字节对齐） |
+| `0x70` | `Q_BASE_GEMM` | RW | 队列基址（字节），低 5 位必须为 0（32 字节对齐） |
 | `0x71` | `Q_BASE_DMA` | RW | 同上 |
-| `0x72` | `Q_CAP_GEMM` | RW | 容量（项数），0 = 该队列不准入 |
+| `0x72` | `Q_CAP_GEMM` | RW | 容量（**包数**），0 = 该队列不准入 |
 | `0x73` | `Q_CAP_DMA` | RW | 同上 |
-| `0x74..0x77` | `Q_WPTR_*` / `Q_RPTR_*` | RO | 已提交写指针 / 读指针，调试用 |
-| `0x78` | `Q_OSTATE` | RO | 队列状态（`{empty, wrOutstanding}`，3 bit；地址 bit0 选队列，故该地址恒给 GEMM 队列），调试用，正常运行不轮询 |
+| `0x74..0x77` | `Q_WPTR_*` / `Q_RPTR_*` | RO | 已提交写指针 / 读指针（包序号），调试用 |
+| `0x78` | `Q_OSTATE` | RO | 队列状态（`{rdOutstanding, wrOutstanding, empty}`，位宽 `QueenConfig.qStateWidth`；地址 bit0 选队列，故该地址恒给 GEMM 队列），调试用，正常运行不轮询 |
+| `0x79` | `Q_PACK_TIMEOUT` | RW | 打包超时（cycle，8 bit，两条队列共用），复位 8，0 = 不等待 |
 
-- 这组寄存器在 SCHED 地址空间，**只能由 `QWR1` 访问**：`QWR2` 的 `regBase` 只有 6 位（覆盖 `0x00..0x3F`），够不到该区；用 `QWR2` 指向该区按非法写地址报 `wrErr`。`0x74..0x78` 是只读观测寄存器，写一律报 `wrErr`。
+- 这组寄存器在 SCHED 地址空间，**只能由 `QWR1` 访问**：`QWR2` 的 `regBase` 只有 6 位（覆盖 `0x00..0x3F`），够不到该区；用 `QWR2` 指向该区按非法写地址报 `wrErr`。`0x74..0x78` 是只读观测寄存器，写一律报 `wrErr`；`0x79` 是配置类寄存器，可读可写，**不随 flush 复位**。
 - 复位后 `Q_BASE_*`/`Q_CAP_*` 全为 0，两条队列都「不准入」：CPU 发 GEMM/DMA 指令会一直等前端 ready，不报错也不丢指令。
 - **顺序约定**：这些寄存器走 SCHED 通路，与 GEMM/DMA 队列指令之间**没有顺序保证**。软件必须在该队列发出第一条指令之前完成基址与容量配置；运行中改配置需自行保证该队列已空。
-- 配置非法（基址未 64 字节对齐、`基址 + 容量 × 64` 越出地址空间、容量超过 `QueenConfig.cmdRingDepth`）时该队列不发任何总线请求，并报 kind=5/code 1。
+- 配置非法（基址未 32 字节对齐、`基址 + 容量 × 32` 越出地址空间、容量超过 `QueenConfig.cmdRingDepth`）时该队列不发任何总线请求，并报 kind=5/code 1。
+- 容量单位是**包**而非指令：准入按「已写入未消费 + 打包中/待写 + 本批与下一批」折算成包数来卡，最坏批次下 `Q_CAP_*` 至少要 `instructionLanes + 2`（默认 4 lane 时为 6）才可能收下第一批指令。`cmdRingDepth` 默认 32 包 = 1 KB。
 
-**提交边界**：队列项只有在**同一项里含 `RUN`（`QCTRL cmd=4'b1001`）或 `QRD`** 时，才会在它的写响应返回后提交给读侧；一个既无 `RUN` 也无 `QRD` 的项永远不会被取指执行。因此**每组配置写必须以一条 `RUN`（或 `QRD`）收尾**——边界项把它之前的项一并提交。
+**打包与封口**：写侧把收到的指令槽攒进一个 256 bit 累加器，凑满、下一槽放不下、`cnt == 5`、剩余不足 48 bit，或收到 `RUN`/`QRD` 时立即封口并写出；都没触发时等满 `Q_PACK_TIMEOUT` 拍后封口。`Q_PACK_TIMEOUT = 0` 表示不等超时，累加器里只要有槽就立刻封口。超时只影响包密度（进而影响容量占用与取指延迟），不改变指令顺序。
 
-**写侧应答即退休**：GEMM/DMA 指令在队列写侧收下即应答，CPU 侧指令照常退休，此时该项可能还在写内存的路上；`QRD` 例外，要等读侧真正执行后才经 `asyncRd` 应答。写内存阶段失败无法回溯成同步异常，只能报 kind=5/code 0（见 16.3）。
+**提交边界**：队列包只有在**同一包里含 `RUN`（`QCTRL cmd=4'b1001`）或 `QRD`** 时，才会在它的写响应返回后提交给读侧；一个既无 `RUN` 也无 `QRD` 的包永远不会被取指执行。因此**每组配置写必须以一条 `RUN`（或 `QRD`）收尾**——边界包把它之前的包一并提交。
+
+**写侧应答即退休**：GEMM/DMA 指令在队列写侧收下即应答，CPU 侧指令照常退休，此时该指令可能还在写内存的路上；`QRD` 例外，要等读侧真正执行后才经 `asyncRd` 应答。写内存阶段失败无法回溯成同步异常，只能报 kind=5/code 0（见 16.3）。
 
 **容量与在途**：队列满时前端 ready 拉低，CPU 被反压，指令不丢不重；已开头的写突发必须发完，flush 也不能掐断。`QRD` 在前端接受时就占用在途表槽位，`qrdDepth` 是系统内 QRD 总数上限（已接受未执行 + 执行中 + 已响应未退休），软件发出的 QRD 总量不得超过它。
 
@@ -532,7 +536,7 @@ CPU 感知后端完成有两条通路：
 - `FENCE/WAIT_*` 只阻塞本端点后续派发，不产生任何 CPU 可见事件。软件不得把"指令已退休"当作设备工作已完成。
 - 设备中断是电平 + sticky 位，同一位在软件读走前多次完成会合并；需要计数时用设备私有的完成计数寄存器，Queen 不提供。
 - **`POLL_EQ`/`ATOMIC_RMW` 不产生 CPU 可见完成通知**（已裁定，见第 13/14 章）：`POLL_EQ` 阻塞本队列队头，`ATOMIC_RMW` 发出即放行。CPU 需要感知时读内存本身。
-- 同步状态的软件读通路已落地：`QRD endpoint=SCHED` 读 `0x40..0x5F EVENT[0..31]`、`0x60..0x67 TIMELINE[0..7]`、`0x68..0x6B FAULT_VALID/KIND/ENDPOINT/CODE`、`0x70..0x78` 队列配置与指针；`QWR1 endpoint=SCHED, 0x00` 清 fault、`0x01` 触发恢复。SCHED **不提供可读的 idle 寄存器**（`0x6C` 已删除，读回 `err=1/data=0`）；`0x02/0x03` 已随 polling/atomic 迁出 SCHED，读写均非法。完整映射见 `queenHarewareInterface.md` 第 15 章。
+- 同步状态的软件读通路已落地：`QRD endpoint=SCHED` 读 `0x40..0x5F EVENT[0..31]`、`0x60..0x67 TIMELINE[0..7]`、`0x68..0x6B FAULT_VALID/KIND/ENDPOINT/CODE`、`0x70..0x79` 队列配置、指针与打包超时；`QWR1 endpoint=SCHED, 0x00` 清 fault、`0x01` 触发恢复。SCHED **不提供可读的 idle 寄存器**（`0x6C` 已删除，读回 `err=1/data=0`）；`0x02/0x03` 已随 polling/atomic 迁出 SCHED，读写均非法。完整映射见 `queenHarewareInterface.md` 第 15 章。
 - 每条队列另有 **Queen 内部寄存器窗口 `0x300..0x3FF`**：`QWR1/QRD endpoint=GEMM/DMA` 落在该窗口的访问由 Queen 自己的同步执行点消费，**不转发给设备**。`0x300+0x10*q POLL_INTERVAL`、`0x301+0x10*q POLL_TIMEOUT`（`q=0` GEMM、`q=1` DMA）只接受本队列的访问；`0x320..0x36F` 保留给循环参数，窗口内其余地址一律回 `wrErr`/读 `err=1`。
 
 ---
@@ -599,7 +603,7 @@ kind=5「指令队列」是内存队列引入的异步错误来源（`faultKindW
 | code | 含义 | endpoint |
 | :---: | :--- | :--- |
 | 0 | 队列内存读写总线错误 | 0 = GEMM 队列、1 = DMA 队列 |
-| 1 | 队列配置非法（基址未 64 字节对齐、`基址 + 容量 × 64` 越界、容量超过 `cmdRingDepth`） | 3 = SCHED |
+| 1 | 队列配置非法（基址未 32 字节对齐、`基址 + 容量 × 32` 越界、容量超过 `cmdRingDepth`） | 3 = SCHED |
 
 kind=5/code 1 是配置电平，只在它拉高的那一拍上报一次；软件改对配置前不会重复触发。
 
@@ -688,7 +692,7 @@ void queen_queue_config(unsigned endpoint, uint32_t base, uint32_t cap);
 34. 验证 flush 期间前端接受并丢弃（合法指令照常 fire、不入队、不派发），在途与新收 `QRD` 一律以 `asyncRd` 回 `data=0xdeadbeef`（`rd=x0` 不回写）、不记 fault，迟到 completion 不置同步状态也不记 fault。
 35. 验证 `flushAck` 只在内部全排空、两设备 `deviceIdle` 且连续 `flushQuietCycles` 拍无扰动后拉起；静默窗内 CPU 再发指令须重新计数；`flushReq` 有效期间 Queen 全程停在 flush 态（`idle=0`、新 QRD 仍回 dummy）；完成后 event/timeline/fault/openGroup 清零而 `POLL_INTERVAL` 保持。
 36. 验证内存队列的配置顺序：先写 `Q_BASE_*`/`Q_CAP_*` 再发该端点第一条指令；未配置（复位值 0）时该端点 ready 恒为 0、指令不丢不报；配置非法时报 kind=5/code 1 且该队列不发任何总线请求。
-37. 验证提交边界：既无 `RUN` 也无 `QRD` 的队列项永不被取指派发；含边界的项在写响应返回后才提交，边界之前的项一并提交；读侧不取未提交段。
+37. 验证提交边界：既无 `RUN` 也无 `QRD` 的队列包永不被取指派发；含边界的包在写响应返回后才提交，边界之前的包一并提交；读侧不取未提交段。
 38. 验证写侧应答即退休：GEMM/DMA 指令在写侧收下当拍即应答；写内存阶段的总线错误报 kind=5/code 0（endpoint 0=GEMM 队列、1=DMA 队列），软件按 16.3 的流程 flush 并重新提交。
 39. 验证 `POLL_EQ`/`ATOMIC_RMW` 在共享内存主接口上严格优先于两条队列的写侧与取指，且无硬件保底；软件侧按 13 章的下限约定设置 `POLL_INTERVAL` 后，队列取指不被饿死。
 40. 验证事件区总线从口：写 `0x40..0x5F` 按写 1 置位、字节使能之外的字节不生效、写 0 与窗口外地址无副作用且回 `PSLVERR`、读访问回 `PSLVERR`；远端置位与 `SIGNAL_EVENT flag=0` 同拍逐位置位优先，与硬件完成源同拍按位或；flush 后清零。

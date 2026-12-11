@@ -308,18 +308,26 @@ Queen 内部只接收 GEMM、DMA 和 SCHED 的指令，不包含 VPU command que
 GEMM/DMA 内存队列的外部可见契约：
 
 ```text
-队列项      : 定长 64 字节；lane i 占 12 字节（inst/rs1/rs2），偏移 48 处 4 字节 valid 掩码
+队列包      : 定长 32 字节；16 bit 包头 + 240 bit 载荷，最多 5 个槽
+              槽宽只有 80（双操作数）与 48（单操作数 / 仅 rd）两种
+              包头 bit 2k = 槽 k 有效、bit 2k+1 = 槽 k 类型（0 = 48、1 = 80），k = 0..4；bit[15:10] 恒 0
+              槽 k 起始位 = 16 + Σ_{j<k} 槽宽(j)；有效位必须构成前缀，解析器在第一个无效槽处停止
 基址/容量   : SCHED 0x70..0x73（QWR1 only）；Q_CAP_* = 0 → 队列禁用，该端点 lane ready 恒 0
-提交边界    : 队列项含 RUN（funct3==3 && cmd==9）或 QRD（funct3==2）才算边界
-              只有边界项的 B 响应返回后已提交写指针才推进；无边界项永不取指
-读侧        : 在途读深度 1（不预取），一次一项（memDataBits=256 时 2 拍）
+              容量单位是包；基址 32 字节对齐
+打包/封口   : 凑满、下一槽放不下、cnt == 5、剩余 < 48 bit、槽是 RUN 或 QRD → 当拍封口
+              否则等满 SCHED 0x79 Q_PACK_TIMEOUT（两条队列共用，复位 8，0 = 不等待）后封口
+提交边界    : 队列包含 RUN（funct3==3 && cmd==9）或 QRD（funct3==2）才算边界
+              只有边界包的 B 响应返回后已提交写指针才推进；无边界包永不取指
+读侧        : 在途读深度 cfg.queueReadOutstanding（默认 8，1..64），按包序取已提交包
+              读回的包按槽序重新组装成前缀有效的 4-lane 组，组不跨包
+写侧在途    : 封口后的 256 bit 包缓冲深度固定 2，与 cfg.queueWriteInflight（默认 2，1..16）解耦
 写侧应答    : in.fire 即应答，CPU 侧退休点仍是 inst.fire；不等待总线响应
 总线        : 与 poll/atomic 共用顶层一个 memAxi，经 QueenMemArbiter 两级仲裁
               队列流量固定 ID = queueAxiId = memInflightDepth + 1
-flush       : 清全部指针与未发出的项；迟到响应按在途计数吞掉
+flush       : 清全部指针与未发出的包；迟到响应按在途计数吞掉
               已握手过 AW 或 W 的那一笔必须把突发发完（否则从口会一直等 WLAST）
 错误        : B/R resp != OKAY → fault kind=5/code 0（endpoint = 队列）
-              基址未 64 字节对齐 / 容量越界 / cap > cmdRingDepth → kind=5/code 1（endpoint=SCHED）
+              基址未 32 字节对齐 / 容量越界 / cap > cmdRingDepth → kind=5/code 1（endpoint=SCHED）
 ```
 
 SCHED 侧由 `QueenSchedCtrl` 按 lane 序执行：队头连续的 `QWR1/QWR2` 切片一拍并行执行，`QRD/SIGNAL_EVENT/SIGNAL_TIMELINE/TRACE_TAG` 各独占一拍（`TRACE_TAG` 消费时就地吐出一条 trace 记录），不建立执行队列。SCHED 寄存器映射已实现（第 15 章）；`POLL_EQ/ATOMIC_RMW` 由 `QueenMemMaster` 经系统内存主接口执行（第 8 章）。
@@ -359,7 +367,7 @@ class QueenEndpointEntry(cfg: QueenConfig) extends Bundle {
 }
 ```
 
-该 entry 只用于 Queen 内部的 GEMM/DMA 派发队列，不携带配置快照：`QWR` 的 operand 是寄存器地址与数据，`RUN` 的 operand 是 `swTag`。物理上 GEMM/DMA 的队列项是内存里的 64 字节整包（见 4.1），不按 entry 逐条存储；`pc` 不进队列项（`QueenDsaCommand` 无 `pc` 字段），仅 `QueenIssue`/`QueenTrap`/`QueenQrdEntry` 保留 `pc`。无论物理编码如何，必须保持以下顺序：
+该 entry 只用于 Queen 内部的 GEMM/DMA 派发队列，不携带配置快照：`QWR` 的 operand 是寄存器地址与数据，`RUN` 的 operand 是 `swTag`。物理上 GEMM/DMA 的队列项是内存里的 32 字节包（见 4.1），不按 entry 逐条存储；`pc` 不进队列项（`QueenDsaCommand` 无 `pc` 字段），仅 `QueenIssue`/`QueenTrap`/`QueenQrdEntry` 保留 `pc`。无论物理编码如何，必须保持以下顺序：
 
 - 同一 GEMM/DMA endpoint 的 QWR/RUN/FENCE/WAIT/TRACE 严格按入队顺序执行。
 - FENCE/WAIT 未完成时，后续 entry 不得越过。
@@ -759,7 +767,7 @@ val memAxi = master(Axi4(cfg.memAxiConfig))
 | 主口 | 优先级 | 事务形态 |
 |---|---|---|
 | 0 = `QueenMemMaster`（poll/atomic） | **严格最高**（D-3/D-21） | 单拍 32 位窄访问，`len=0`/`size=2` |
-| 1 = GEMM 队列 | 与 DMA 队列轮询 | 写：64 字节项；读：一次一项 |
+| 1 = GEMM 队列 | 与 DMA 队列轮询 | 写：32 字节包；读：一次一包 |
 | 2 = DMA 队列 | 同上 | 同上 |
 
 - AW 与 AR 各有独立的轮询偏好寄存器：队列流量之间每发一笔就换边；`QueenMemMaster` 有请求时永远先给。
@@ -777,10 +785,10 @@ poll/atomic 侧：
 
 队列侧：
 
-- 一项 64 字节，`beats = ceil(64 / (memDataBits/8))`（默认 2 拍）；`size = log2Ceil(min(beatBytes, 64))`、`burst = INCR`、W 的 `strb` 只覆盖该项实际字节。
-- 地址 = `Q_BASE_* + (项序号 << 6)`；项序号在 `Q_CAP_* - 1` 处回绕。
+- 一包 32 字节，`beats = ceil(32 / (memDataBits/8))`（`memDataBits = 256` 时 1 拍）；`size = log2Ceil(min(beatBytes, 32))`、`burst = INCR`、W 的 `strb` 只覆盖该包实际字节。
+- 地址 = `Q_BASE_* + (包序号 << 5)`；包序号在 `Q_CAP_* - 1` 处回绕。
 - 写命令的 `W` 等 `AW` 握手后的下一拍才发（AXI 禁止 `WVALID` 依赖 `AWREADY`），因此 AW/W 配对恒一一对应。
-- 在途写上限 2 笔（受响应配对表深度约束），在途读深度 1（不预取）。
+- 在途写上限 `cfg.queueWriteInflight`（默认 2，`1..16`），在途读深度 `cfg.queueReadOutstanding`（默认 8，`1..64`，按包序取已提交包，不乱序预取）。
 
 ID 与退休：
 
@@ -870,7 +878,9 @@ case class QueenConfig(
   nativeLanes: Int = 0,
   frontendDepth: Int,
   qrdDepth: Int,
-  cmdRingDepth: Int = 16,
+  cmdRingDepth: Int = 32,
+  queueReadOutstanding: Int = 8,
+  queueWriteInflight: Int = 2,
   memInflightDepth: Int = 8,
   memDataBits: Int = 256,
   extAtomic: Boolean = false,
@@ -887,9 +897,9 @@ case class QueenConfig(
 
 elaboration 阶段至少检查：
 
-- `instructionLanes >= 1`，且 `QueenCmdQueueMem` 要求 `instructionLanes <= 4`（valid 掩码固定在队列项偏移 48）；
+- `instructionLanes >= 1`（一包最多 5 个槽，槽宽只有 80/48 bit，与 lane 数无关）；
 - `nativeLanes >= 0` 且派生的 `nativeWidth`（0 表示等于 `instructionLanes`）落在 `1..instructionLanes`；
-- 所有 depth >= 1，`cmdRingDepth >= 2`；
+- 所有 depth >= 1，`cmdRingDepth >= 2`，`queueReadOutstanding` 落在 `1..64`，`queueWriteInflight` 落在 `1..16`；
 - `xlen == 32`（数据通路固定 32 位）；
 - `timelineCount == 8`（`hwSignal.timeline` 为 3-bit）；
 - `eventGroupCount == 32`（`hwSignal.group` 为 5-bit）；
@@ -900,9 +910,11 @@ elaboration 阶段至少检查：
 当前 RTL 的 `QueenConfig` 已实现：
 
 - `qrdDepth = 16`（`require(qrdDepth >= 1)`）：**系统内 QRD 总数上限**（已 accept 未执行 + 执行中 + 已应答未退休），也是每个来源响应 FIFO 的深度；深度不必是 2 的幂（物理索引用 `% qrdDepth` 取槽，与计数寄存器分离）。
-- `cmdRingDepth = 16`（`require(cmdRingDepth >= 2)`）：**每端点内存队列的条目数上限**；软件配的 `Q_CAP_*` 不得超过它。队列本体在系统内存，片上只有待发项缓冲、在途写表与读数据寄存。
+- `cmdRingDepth = 32`（`require(cmdRingDepth >= 2)`）：**每端点内存队列的包数上限**（每包 32 字节，默认 1 KB）；软件配的 `Q_CAP_*` 不得超过它。队列本体在系统内存，片上只有槽缓冲、256 bit 打包累加器、封口后的包缓冲（深度固定 2）、在途写表与读包缓冲。
+- `queueReadOutstanding = 8`（`require(1..64)`）：单条队列同时可挂在总线上的读笔数；读侧包缓冲深度与仲裁器 `rOrder` 深度随之放大。
+- `queueWriteInflight = 2`（`require(1..16)`）：单条队列同时可挂在总线上的写笔数；只放大 B 响应配对 FIFO 与仲裁器 `bOrder`/`awOrder`，不放大封口后的包缓冲。
 - `memInflightDepth = 8`（`require(memInflightDepth >= 1)`）：`QueenMemMaster` 在途表槽数，即同时可接受的 `POLL_EQ`/`ATOMIC_RMW` 请求数上限；派生 `memIdWidth = log2Ceil(memInflightDepth + 2)`、`queueAxiId = memInflightDepth + 1`。
-- `memDataBits = 256`：AXI4 数据位宽，同时决定一条 64 字节队列项占几拍。
+- `memDataBits = 256`：AXI4 数据位宽，同时决定一个 32 字节队列包占几拍。
 - `extAtomic = false`：`true` 时原子指令作为 AXI5 ATOP 事务直接下发。
 - `flushQuietCycles = 8`（`require(flushQuietCycles >= 1)`）：flush 排空后到拉 `flushAck` 之间要求连续无扰动的拍数。
 
@@ -935,7 +947,7 @@ elaboration 阶段至少检查：
 20. 验证 atomic 请求映射为平台原子事务，且 `memInflightDepth` 笔在途时响应仍按请求序消费。
 21. 验证两条指令队列的写与取指经 `QueenMemArbiter` 汇聚到顶层一个 `memAxi`：poll/atomic 严格优先、两条队列轮询；队列 ID 恒为 `queueAxiId`，响应靠发出序 FIFO 路由回原队列；`W` 跟随 `AW` 顺序。
 22. 验证队列提交边界：只有含 `RUN`/`QRD` 的项在 B 响应返回后推进已提交写指针；无边界项永不取指；边界项之后的项随它一并提交。
-23. 验证队列配置：`Q_CAP_* = 0` 时该端点 lane `ready` 恒 0；基址未 64 字节对齐、容量越界或超过 `cmdRingDepth` 时报 kind=5/code 1 且该队列不准入；`Q_WR2` 指向 `0x70..0x78` 报 `wrErr`。
+23. 验证队列配置：`Q_CAP_* = 0` 时该端点 lane `ready` 恒 0；基址未 32 字节对齐、容量越界或超过 `cmdRingDepth` 时报 kind=5/code 1 且该队列不准入；`Q_WR2` 指向 `0x70..0x79` 报 `wrErr`。
 24. 验证队列 flush：指针清零、未发出的项丢弃、迟到响应按在途计数吞掉、已开头突发仍发完。
 25. 验证 QRD 在途表槽在队列未执行期间已占用：槽满时后续 QRD 被挡住，而不是入队。
 26. 验证 fault 后失败工作不发布 event/timeline 成功状态，`flushAck` 拉起前不残留旧 context 事件。
@@ -1316,21 +1328,22 @@ SCHED 端点的寄存器由 `QueenSchedCtrl` 就地实现，**不复用 `QueenDs
 | `0x69` | `FAULT_KIND` | RO | 0 | 3 bit：0=设备执行错误 / 1=写非法地址 / 2=timeline 回退 / 3=内存错误（code 0=总线错误、1=未对齐、2=POLL_EQ 超时）/ 4=QRD 读错误（code 恒 0）/ 5=指令队列（code 0=队列访存总线错误、1=队列配置非法） |
 | `0x6A` | `FAULT_ENDPOINT` | RO | 0 | GEMM=0、DMA=1、VPU=2、SCHED=3；kind=5 时 0/1 指 GEMM/DMA 队列、3 指配置类 |
 | `0x6B` | `FAULT_CODE` | RO | 0 | `faultCodeWidth` 位错误码 |
-| `0x70` | `Q_BASE_GEMM` | RW | 0 | GEMM 指令队列基址（字节，32 位；低 6 位必须为 0） |
+| `0x70` | `Q_BASE_GEMM` | RW | 0 | GEMM 指令队列基址（字节，32 位；低 5 位必须为 0，即 32 字节对齐） |
 | `0x71` | `Q_BASE_DMA` | RW | 0 | 同上 |
-| `0x72` | `Q_CAP_GEMM` | RW | 0 | GEMM 队列容量（项数，`0..cmdRingDepth`）；**0 = 禁用该队列** |
+| `0x72` | `Q_CAP_GEMM` | RW | 0 | GEMM 队列容量（**包数**，`0..cmdRingDepth`，每包 32 字节）；**0 = 禁用该队列**。最坏批次下至少要 `instructionLanes + 2` 才收得下第一批 |
 | `0x73` | `Q_CAP_DMA` | RW | 0 | 同上 |
-| `0x74` | `Q_WPTR_GEMM` | RO | 0 | 已提交写指针（项序号，调试用） |
+| `0x74` | `Q_WPTR_GEMM` | RO | 0 | 已提交写指针（包序号，调试用） |
 | `0x75` | `Q_WPTR_DMA` | RO | 0 | 同上 |
-| `0x76` | `Q_RPTR_GEMM` | RO | 0 | 读指针（调试用） |
+| `0x76` | `Q_RPTR_GEMM` | RO | 0 | 读指针（包序号，调试用） |
 | `0x77` | `Q_RPTR_DMA` | RO | 0 | 同上 |
-| `0x78` | `Q_OSTATE` | RO | 0 | GEMM 队列的 `{empty, wrOutstanding}`（3 bit；bit0 选队列故 `0x78` 恒给 GEMM；调试用） |
+| `0x78` | `Q_OSTATE` | RO | 0 | GEMM 队列的 `{rdOutstanding, wrOutstanding, empty}`（位宽 `cfg.qStateWidth = 1 + log2Ceil(queueWriteInflight+1) + log2Ceil(queueReadOutstanding+1)`，默认 7；bit0 选队列故 `0x78` 恒给 GEMM，DMA 队列的状态被 `0x79` 占住读不到；调试用） |
 | `0x6C..0x6F` | 保留 | — | 0 | 写报 `wrErr`，读报 `err=1/data=0`（`0x6C` 原为 `IDLE`，已删除） |
-| `0x79..0x3FF` | 保留 | — | 0 | 写报 `wrErr`，读报 `err=1/data=0` |
+| `0x79` | `Q_PACK_TIMEOUT` | RW | 8 | 打包超时（cycle，8 bit，**两条队列共用**）；0 = 不等待，累加器里有槽就封口。配置类寄存器，不随 flush 复位 |
+| `0x7A..0x3FF` | 保留 | — | 0 | 写报 `wrErr`，读报 `err=1/data=0` |
 
 四个 fault 字段是四个独立寄存器，不打包成一个字，软件按需单读。
 
-**`0x70..0x73` 只能由 `QWR1` 写**：`QWR2` 的 `regBase` 只有 6 位（覆盖 `0x00..0x3F`），够不到该区；用 `QWR2` 指向该区按非法写地址报 `wrErr`。`0x74..0x78` 是只读观测寄存器，写一律报 `wrErr`。队列配置走 SCHED 通路，与 GEMM/DMA 队列指令之间**没有顺序保证**，软件必须在该队列发第一条指令之前完成配置；运行中改配置需自行保证该队列已空。
+**`0x70..0x73` 与 `0x79` 只能由 `QWR1` 写**：`QWR2` 的 `regBase` 只有 6 位（覆盖 `0x00..0x3F`），够不到该区；用 `QWR2` 指向该区按非法写地址报 `wrErr`。`0x74..0x78` 是只读观测寄存器，写一律报 `wrErr`。队列配置走 SCHED 通路，与 GEMM/DMA 队列指令之间**没有顺序保证**，软件必须在该队列发第一条指令之前完成配置；运行中改配置需自行保证该队列已空。
 
 `IDLE` 寄存器已删除：SCHED 不再提供可读的 idle 寄存器，`0x6C` 按保留地址处理（写报 `wrErr`、读报 `err=1/data=0`）。顶层 `idle` 端口仍与在途读表空、内存主接口空、flush 控制器空闲取与，只对硬件可见。
 
