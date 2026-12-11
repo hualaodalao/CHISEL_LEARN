@@ -10,7 +10,7 @@ import chisel3.util._
   * 0x40..0x5F EVENT[0..31](RO) / 0x60..0x67 TIMELINE[0..7](RO) /
   * 0x68..0x6B FAULT_VALID/KIND/ENDPOINT/CODE(RO) /
   * 0x70..0x71 Q_BASE_GEMM/DMA(RW) / 0x72..0x73 Q_CAP_GEMM/DMA(RW) /
-  * 0x74..0x75 Q_WPTR(RO) / 0x76..0x77 Q_RPTR(RO) / 0x78 Q_OSTATE(RO)。
+  * 0x74..0x75 Q_WPTR(RO) / 0x76..0x77 Q_RPTR(RO) / 0x78 Q_OSTATE(RO) / 0x79 Q_PACK_TIMEOUT(RW)。
   * 队列寄存器只能由 QWR1 访问：QWR2 的 regBase 只有 6 位，够不到 0x70 以上。
   * 其余地址写回 wrErr、读回 err。
   */
@@ -36,7 +36,8 @@ class QueenSchedCtrl(val cfg: QueenConfig) extends Module {
         val qCap = Output(Vec(2, UInt(log2Ceil(cfg.cmdRingDepth + 1).W)))
         val qWptr = Input(Vec(2, UInt(log2Ceil(cfg.cmdRingDepth).W)))
         val qRptr = Input(Vec(2, UInt(log2Ceil(cfg.cmdRingDepth).W)))
-        val qState = Input(Vec(2, UInt(3.W)))
+        val qState = Input(Vec(2, UInt(cfg.qStateWidth.W)))
+        val qPackTimeout = Output(UInt(8.W))
     })
 
     private val lanes = cfg.instructionLanes
@@ -95,11 +96,14 @@ class QueenSchedCtrl(val cfg: QueenConfig) extends Module {
         !alone && !io.flushing && cand(j).valid && j.U(cntW.W) < fwdLen))
     // QWR2 的 regBase 只有 6 位，够不到 0x70 以上的队列寄存器，所以队列配置只能由 QWR1 写。
     private def qwr1(addr: UInt): Bool =
-        addr === 0x70.U || addr === 0x71.U || addr === 0x72.U || addr === 0x73.U
+        addr === 0x70.U || addr === 0x71.U || addr === 0x72.U || addr === 0x73.U ||
+            addr === 0x79.U
     private def wrLegal(addr: UInt, w1: Bool): Bool =
         addr === 0.U || addr === 1.U || (w1 && qwr1(addr))
     private val qBaseReg = RegInit(VecInit(Seq.fill(2)(0.U(cfg.xlen.W))))
     private val qCapReg = RegInit(VecInit(Seq.fill(2)(0.U(log2Ceil(cfg.cmdRingDepth + 1).W))))
+    // 打包超时是配置类寄存器：两条队列共用一个，不随 flush 复位。
+    private val qPackTimeoutReg = RegInit(8.U(8.W))
     private val clear = Wire(Vec(lanes, Bool()))
     private val recover = Wire(Vec(lanes, Bool()))
     for (j <- 0 until lanes) {
@@ -117,9 +121,11 @@ class QueenSchedCtrl(val cfg: QueenConfig) extends Module {
         when(wrSel(j) && isW1 && addr0 === 0x71.U) { qBaseReg(1) := b.rs1 }
         when(wrSel(j) && isW1 && addr0 === 0x72.U) { qCapReg(0) := b.rs1 }
         when(wrSel(j) && isW1 && addr0 === 0x73.U) { qCapReg(1) := b.rs1 }
+        when(wrSel(j) && isW1 && addr0 === 0x79.U) { qPackTimeoutReg := b.rs1(7, 0) }
     }
     io.qBase := qBaseReg
     io.qCap := qCapReg
+    io.qPackTimeout := qPackTimeoutReg
     io.faultClear := clear.asUInt.orR
 
     private val sel = VecInit((0 until lanes).map(j => alone && j.U(cntW.W) === firstOtherIdx))
@@ -160,19 +166,21 @@ class QueenSchedCtrl(val cfg: QueenConfig) extends Module {
     private val isQWptr = rdAddr === 0x74.U || rdAddr === 0x75.U
     private val isQRptr = rdAddr === 0x76.U || rdAddr === 0x77.U
     private val isQOstate = rdAddr === 0x78.U
+    private val isQPackTimeout = rdAddr === 0x79.U
     // 0x70 起每对寄存器的低位选队列：0 = GEMM、1 = DMA。
     private val qSel = rdAddr(0)
-    private val qField = Mux(isQBase, qBaseReg(qSel),
-        Mux(isQCap, qCapReg(qSel).pad(32),
-            Mux(isQWptr, io.qWptr(qSel).pad(32),
-                Mux(isQRptr, io.qRptr(qSel).pad(32), io.qState(qSel).pad(32)))))
+    private val qField = Mux(isQPackTimeout, qPackTimeoutReg.pad(32),
+        Mux(isQBase, qBaseReg(qSel),
+            Mux(isQCap, qCapReg(qSel).pad(32),
+                Mux(isQWptr, io.qWptr(qSel).pad(32),
+                    Mux(isQRptr, io.qRptr(qSel).pad(32), io.qState(qSel).pad(32))))))
     private val faultField = VecInit(Seq(
         Cat(0.U(32.W), io.faultValid)(31, 0),
         Cat(0.U(32.W), io.faultKind)(31, 0),
         Cat(0.U(32.W), io.faultEndpoint)(31, 0),
         Cat(0.U(32.W), io.faultCode)(31, 0)))(rdAddr(1, 0))
     private val rdLegal = isEvent || isTimeline || isFault ||
-        isQBase || isQCap || isQWptr || isQRptr || isQOstate
+        isQBase || isQCap || isQWptr || isQRptr || isQOstate || isQPackTimeout
     io.resp.valid := exec && isQrd
     io.resp.bits.err := !rdLegal
     io.resp.bits.data := Mux(!rdLegal, 0.U(32.W),

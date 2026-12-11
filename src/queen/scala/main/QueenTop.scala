@@ -75,6 +75,7 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     schedCtrl.io.qWptr := decoder.io.qWptr
     schedCtrl.io.qRptr := decoder.io.qRptr
     schedCtrl.io.qState := decoder.io.qState
+    decoder.io.qPackTimeout := schedCtrl.io.qPackTimeout
     qrd.io.markDummy := flush.io.start
     qrd.io.flushing := flush.io.flushing
     io.asyncRd <> qrd.io.asyncRd

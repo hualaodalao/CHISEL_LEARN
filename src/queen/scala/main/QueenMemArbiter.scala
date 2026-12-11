@@ -32,11 +32,13 @@ class QueenMemArbiter(val cfg: QueenConfig) extends Module {
 
     private val rrAw = RegInit(GEMM.U(2.W))
     private val rrAr = RegInit(GEMM.U(2.W))
-    private val bOrder = Module(new Queue(UInt(2.W), 4))
-    private val rOrder = Module(new Queue(UInt(2.W), 2))
+    // 两条队列共用一个 ID，响应只能靠发出序 FIFO 配对；深度要覆盖两条队列各自的在途上限。
+    private val bOrder = Module(new Queue(UInt(2.W), 2 * cfg.queueWriteInflight))
+    private val rOrder = Module(new Queue(UInt(2.W), 2 * cfg.queueReadOutstanding))
 
     // ---- 写地址与写数据：W 跟随 AW 的发出序 ----
-    private val awOrder = Module(new Queue(UInt(2.W), cfg.memInflightDepth + 4))
+    private val awOrder = Module(new Queue(UInt(2.W),
+        cfg.memInflightDepth + 2 * cfg.queueWriteInflight))
     private val awReq = VecInit(io.masters.map(_.aw.valid))
     private val awGrant = pick(awReq, rrAw)
     // 队列命令的响应要靠 bOrder 路由，登记不下就不能发。

@@ -8,7 +8,12 @@ case class QueenConfig(
     val instructionLanes: Int = 4,
     val nativeLanes: Int = 0,
     // GEMM/DMA 各一条内存命令队列，此深度是**每端点**的条目数上限；软件配的 Q_CAP_* 不得超过它。
-    val cmdRingDepth: Int = 16,
+    // 单位是 32 字节的打包后队列包，不是指令条数。
+    val cmdRingDepth: Int = 32,
+    // 单条队列同时可挂在总线上的读笔数；读侧包缓冲深度与仲裁器 rOrder 深度随之放大。
+    val queueReadOutstanding: Int = 8,
+    // 单条队列同时可挂在总线上的写笔数；只放大 B 响应配对 FIFO 与仲裁器 bOrder/awOrder。
+    val queueWriteInflight: Int = 2,
     val trapCauseWidth: Int = 8,
     val faultCodeWidth: Int = 8,
     val faultKindWidth: Int = 3,
@@ -29,6 +34,10 @@ case class QueenConfig(
     require(memInflightDepth >= 1)
     require(flushQuietCycles >= 1)
     require(cmdRingDepth >= 2)
+    require(queueReadOutstanding >= 1 && queueReadOutstanding <= 64,
+        s"QueenConfig: queueReadOutstanding($queueReadOutstanding) 须在 1..64")
+    require(queueWriteInflight >= 1 && queueWriteInflight <= 16,
+        s"QueenConfig: queueWriteInflight($queueWriteInflight) 须在 1..16")
     require(trapCauseWidth >= 4)
     require(faultCodeWidth >= 1)
     // 当前定义 kind 0..5，至少要装得下 5。
@@ -50,6 +59,10 @@ case class QueenConfig(
 
     /** 指令队列的写与取指共用的固定 ID，与原子 ID 段和 ID 0 都不重叠。 */
     def queueAxiId: Int = memInflightDepth + 1
+
+    /** `Q_OSTATE` 位宽：`Cat(rdOutstanding, wrOutstanding, empty)`。 */
+    def qStateWidth: Int =
+        1 + log2Ceil(queueWriteInflight + 1) + log2Ceil(queueReadOutstanding + 1)
 
     def memAxiConfig: Axi4Config = Axi4Config(
         addressWidth = xlen,

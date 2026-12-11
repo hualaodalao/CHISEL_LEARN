@@ -24,7 +24,9 @@ class QueenDsaDecoder(val cfg: QueenConfig) extends Module {
         val qCap = Input(Vec(2, UInt(log2Ceil(cfg.cmdRingDepth + 1).W)))
         val qWptr = Output(Vec(2, UInt(log2Ceil(cfg.cmdRingDepth).W)))
         val qRptr = Output(Vec(2, UInt(log2Ceil(cfg.cmdRingDepth).W)))
-        val qState = Output(Vec(2, UInt(3.W)))
+        val qState = Output(Vec(2, UInt(cfg.qStateWidth.W)))
+        // 打包超时由 SCHED 的 0x79 给出，两条队列共用。
+        val qPackTimeout = Input(UInt(8.W))
         val qBusErr = Output(Vec(2, Bool()))
         val qCfgErr = Output(Vec(2, Bool()))
         val gemmAxi = master(Axi4(cfg.memAxiConfig))
@@ -67,16 +69,17 @@ class QueenDsaDecoder(val cfg: QueenConfig) extends Module {
 
     // GEMM 与 DMA 各持一条内存队列，项落在外部内存里；一侧停住只钉住自己的队列。
     // 准入由队列模块的 admit 给出：上游 accept 到入队有一拍延迟，admit 预留了本拍与下拍两格。
-    private val gemmQueue = Module(new QueenCmdQueueMem(cfg))
-    private val dmaQueue = Module(new QueenCmdQueueMem(cfg))
+    private val gemmQueue = Module(new QueenCmdQueueMem(cfg, 0))
+    private val dmaQueue = Module(new QueenCmdQueueMem(cfg, 1))
     private val queues = Seq(gemmQueue, dmaQueue)
     for ((q, i) <- queues.zipWithIndex) {
         q.io.base := io.qBase(i)
         q.io.cap := io.qCap(i)
+        q.io.packTimeout := io.qPackTimeout
         q.io.flushing := io.flushing
         io.qWptr(i) := q.io.wptr
         io.qRptr(i) := q.io.rptr
-        io.qState(i) := Cat(q.io.empty, q.io.wrOutstanding)
+        io.qState(i) := Cat(q.io.rdOutstanding, q.io.wrOutstanding, q.io.empty)
         io.qBusErr(i) := q.io.busErr
         io.qCfgErr(i) := q.io.cfgErr
     }
@@ -164,6 +167,8 @@ class QueenDsaDecoder(val cfg: QueenConfig) extends Module {
     private val ready = Wire(Vec(cfg.instructionLanes, Bool()))
     private var gOpen: Bool = gemmOpen
     private var dOpen: Bool = dmaOpen
+    private var gNext: Bool = gemmOpen
+    private var dNext: Bool = dmaOpen
     // QRD 槽在 accept 时分配，不是在派发时：否则排在 WAIT 后面的读会被后发的读超车。
     private var qrdCnt = 0.U(log2Ceil(cfg.instructionLanes + 1).W)
     for (i <- 0 until cfg.instructionLanes) {
@@ -188,13 +193,21 @@ class QueenDsaDecoder(val cfg: QueenConfig) extends Module {
         io.qrdAlloc(i).bits.source := Mux(endpoint === SCHED.U, 2.U, endpoint)
         io.qrdAlloc(i).bits.dummy := io.flushing
         // openGroup folds in lane order so a QWR and a RUN in the same packet stay ordered.
+        // Legality folds on the lanes that would be taken, not on the ones firing this cycle:
+        // backpressure defers a whole endpoint together and must not turn a RUN that follows its
+        // group-opening QWR into an empty-group trap.
+        val legal = io.inst(i).valid && !blocked(i)
         gOpen = Mux(endpoint === GEMM.U,
-            Mux(fire && isQwr, true.B, Mux(fire && isRun, false.B, gOpen)), gOpen)
+            Mux(legal && isQwr, true.B, Mux(legal && isRun, false.B, gOpen)), gOpen)
         dOpen = Mux(endpoint === DMA.U,
-            Mux(fire && isQwr, true.B, Mux(fire && isRun, false.B, dOpen)), dOpen)
+            Mux(legal && isQwr, true.B, Mux(legal && isRun, false.B, dOpen)), dOpen)
+        gNext = Mux(endpoint === GEMM.U,
+            Mux(fire && isQwr, true.B, Mux(fire && isRun, false.B, gNext)), gNext)
+        dNext = Mux(endpoint === DMA.U,
+            Mux(fire && isQwr, true.B, Mux(fire && isRun, false.B, dNext)), dNext)
     }
-    gemmOpen := Mux(io.flushing, false.B, gOpen)
-    dmaOpen := Mux(io.flushing, false.B, dOpen)
+    gemmOpen := Mux(io.flushing, false.B, gNext)
+    dmaOpen := Mux(io.flushing, false.B, dNext)
 
     private val illegalValid = VecInit((0 until cfg.instructionLanes).map(i =>
         io.inst(i).valid && illegal(i) =/= 0.U))

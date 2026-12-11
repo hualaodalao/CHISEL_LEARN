@@ -78,6 +78,7 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
         var qWptr = Vector(BigInt(0), BigInt(0))
         var qRptr = Vector(BigInt(0), BigInt(0))
         var qState = Vector(BigInt(0), BigInt(0))
+        var qPackTimeout = BigInt(8)
         private val capMask = (BigInt(1) << log2Ceil(cfg.cmdRingDepth + 1)) - 1
 
         dut.io.in.valid.poke(false.B)
@@ -113,11 +114,13 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
             else if (addr == 0x74 || addr == 0x75) (qWptr(addr & 1), false)
             else if (addr == 0x76 || addr == 0x77) (qRptr(addr & 1), false)
             else if (addr == 0x78) (qState(0), false)
+            else if (addr == 0x79) (qPackTimeout, false)
             else (BigInt(0), true)
 
         // QWR2 的 regBase 只有 6 位，够不到 0x70 以上的队列寄存器，所以队列配置只能由 QWR1 写。
         private def wrLegal(addr: Int, w1: Boolean): Boolean =
-            addr == 0 || addr == 1 || (w1 && addr >= 0x70 && addr <= 0x73)
+            addr == 0 || addr == 1 ||
+                (w1 && ((addr >= 0x70 && addr <= 0x73) || addr == 0x79))
 
         private var cycleNo = 0
 
@@ -144,6 +147,7 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
                 dut.io.qRptr(q).poke(qRptr(q).U)
                 dut.io.qState(q).poke(qState(q).U)
             }
+            dut.io.qPackTimeout.expect(qPackTimeout.U)
 
             val done = active && base >= lanes
             val inReady = !active || done
@@ -187,6 +191,7 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
                     if (!c.isW2 && a0 == 0x71) qBaseReg = qBaseReg.updated(1, c.rs1)
                     if (!c.isW2 && a0 == 0x72) qCapReg = qCapReg.updated(0, c.rs1 & capMask)
                     if (!c.isW2 && a0 == 0x73) qCapReg = qCapReg.updated(1, c.rs1 & capMask)
+                    if (!c.isW2 && a0 == 0x79) qPackTimeout = c.rs1 & 0xff
                 }
             }
             for (j <- 0 until lanes) {
@@ -466,6 +471,30 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
         }
     }
 
+    it should "expose the shared pack timeout at 0x79 and keep 0x7A reserved" in {
+        val cfg = QueenConfig()
+        simulate(new QueenSchedCtrl(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            d.cycle(Some(d.offer(0 -> qrd(0x79))))
+            d.drain()
+            d.resps shouldBe Vector((BigInt(8), false))
+            d.cycle(Some(d.offer(0 -> qwr1(0x79, 0x123))))
+            d.drain()
+            d.wrErrs shouldBe empty
+            d.cycle(Some(d.offer(0 -> qrd(0x79))))
+            d.drain()
+            d.resps.last shouldBe (BigInt(0x23), false)
+            // QWR2 的 regBase 够不到 0x79，写它必须报 wrErr 且不改动寄存器。
+            d.cycle(Some(d.offer(0 -> qwr2(0x30, 0x55, 0x66))))
+            d.drain()
+            d.wrErrs shouldBe Vector(Vector(0))
+            d.qPackTimeout shouldBe BigInt(0x23)
+            d.cycle(Some(d.offer(0 -> qrd(0x7a))))
+            d.drain()
+            d.resps.last shouldBe (BigInt(0), true)
+        }
+    }
+
     it should "match an ordered software model under random packets" in {
         val cfg = QueenConfig()
         simulate(new QueenSchedCtrl(cfg)) { dut =>
@@ -483,11 +512,11 @@ class QueenSchedCtrlSpec extends AnyFlatSpec with Matchers with ChiselSim {
                             case 1 => signalTimeline(rng.nextInt(8), rng.nextInt(1 << 20),
                                 rng.nextBoolean())
                             case 2 => traceTag(rng.nextInt(1 << 20))
-                            case 3 => qwr1(Vector(0, 1, 2, 3, 0x70, 0x71, 0x72, 0x73)(
-                                rng.nextInt(8)), rng.nextInt(1 << 20))
+                            case 3 => qwr1(Vector(0, 1, 2, 3, 0x70, 0x71, 0x72, 0x73, 0x79)(
+                                rng.nextInt(9)), rng.nextInt(1 << 20))
                             case 4 => qwr2(rng.nextInt(3), rng.nextInt(1 << 20), rng.nextInt(1 << 20))
-                            case _ => qrd(Vector(0x00, 0x40, 0x5f, 0x60, 0x68, 0x6c, 0x7f)(
-                                rng.nextInt(7)), rng.nextInt(32))
+                            case _ => qrd(Vector(0x00, 0x40, 0x5f, 0x60, 0x68, 0x6c, 0x78, 0x79,
+                                0x7a, 0x7f)(rng.nextInt(10)), rng.nextInt(32))
                         })
                     }
                     if (p.exists(_.nonEmpty)) {
