@@ -215,11 +215,11 @@ module Queen_QueenEndpointCtrl(	// src/queen/scala/main/QueenEndpointCtrl.scala:
       ? _GEN_2[29:7]
       : ctrlSel_1
           ? _GEN_6[29:7]
-          : ctrlSel_2 ? _GEN_8[29:7] : ctrlSel_3 ? _GEN_10[29:7] : 23'h0;	// <stdin>:1558:51, :1849:51, src/queen/scala/main/QueenEndpointCtrl.scala:42:36, :60:30, :62:{26,32}, :84:66
+          : ctrlSel_2 ? _GEN_8[29:7] : ctrlSel_3 ? _GEN_10[29:7] : 23'h0;	// <stdin>:7315:51, :7606:51, src/queen/scala/main/QueenEndpointCtrl.scala:42:36, :60:30, :62:{26,32}, :84:66
   wire [31:0]      ctrlRs1 =
     ctrlSel_0
       ? _GEN_4
-      : ctrlSel_1 ? _GEN_7 : ctrlSel_2 ? _GEN_9 : ctrlSel_3 ? _GEN_11 : 32'h0;	// <stdin>:1558:51, :1849:51, src/queen/scala/main/QueenEndpointCtrl.scala:42:36, :60:30, :62:{26,32}, :84:66
+      : ctrlSel_1 ? _GEN_7 : ctrlSel_2 ? _GEN_9 : ctrlSel_3 ? _GEN_11 : 32'h0;	// <stdin>:7315:51, :7606:51, src/queen/scala/main/QueenEndpointCtrl.scala:42:36, :60:30, :62:{26,32}, :84:66
   wire             isCtrl = ctrlInst[7:5] == 3'h3;	// src/queen/scala/main/QueenEndpointCtrl.scala:62:{26,32}, :90:{34,43}
   wire             isFence_layerCapture = isCtrl & ctrlInst[22:19] == 4'h0;	// src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :62:{26,32}, :87:31, :90:43, :91:{34,41}
   wire             isWaitEvent_layerCapture = isCtrl & ctrlInst[22:19] == 4'h1;	// src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :62:{26,32}, :87:31, :90:43, :92:{38,45}
@@ -350,21 +350,21 @@ module Queen_QueenEndpointCtrl(	// src/queen/scala/main/QueenEndpointCtrl.scala:
   assign io_in_ready = io_in_ready_0;	// src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :29:28
   assign io_out_valid = io_out_valid_0;	// src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :82:36
   assign io_out_bits_0_valid = fwd_0;	// src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :77:{16,33}
-  assign io_out_bits_0_bits_inst = fwd_0 ? _GEN_2 : 32'h0;	// <stdin>:1558:51, :1849:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
-  assign io_out_bits_0_bits_rs1 = fwd_0 ? _GEN_4 : 32'h0;	// <stdin>:1558:51, :1849:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
-  assign io_out_bits_0_bits_rs2 = fwd_0 ? _GEN_5[base[1:0]] : 32'h0;	// <stdin>:1558:51, :1849:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :26:31, :34:42, :42:36, :77:{16,33}, :80:35
+  assign io_out_bits_0_bits_inst = fwd_0 ? _GEN_2 : 32'h0;	// <stdin>:7315:51, :7606:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
+  assign io_out_bits_0_bits_rs1 = fwd_0 ? _GEN_4 : 32'h0;	// <stdin>:7315:51, :7606:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
+  assign io_out_bits_0_bits_rs2 = fwd_0 ? _GEN_5[base[1:0]] : 32'h0;	// <stdin>:7315:51, :7606:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :26:31, :34:42, :42:36, :77:{16,33}, :80:35
   assign io_out_bits_1_valid = fwd_1;	// src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :77:{16,33}
-  assign io_out_bits_1_bits_inst = fwd_1 ? _GEN_6 : 32'h0;	// <stdin>:1558:51, :1849:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
-  assign io_out_bits_1_bits_rs1 = fwd_1 ? _GEN_7 : 32'h0;	// <stdin>:1558:51, :1849:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
-  assign io_out_bits_1_bits_rs2 = fwd_1 ? _GEN_5[idx_1[1:0]] : 32'h0;	// <stdin>:1558:51, :1849:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :34:42, :40:24, :42:36, :77:{16,33}, :80:35
+  assign io_out_bits_1_bits_inst = fwd_1 ? _GEN_6 : 32'h0;	// <stdin>:7315:51, :7606:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
+  assign io_out_bits_1_bits_rs1 = fwd_1 ? _GEN_7 : 32'h0;	// <stdin>:7315:51, :7606:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
+  assign io_out_bits_1_bits_rs2 = fwd_1 ? _GEN_5[idx_1[1:0]] : 32'h0;	// <stdin>:7315:51, :7606:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :34:42, :40:24, :42:36, :77:{16,33}, :80:35
   assign io_out_bits_2_valid = fwd_2;	// src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :77:{16,33}
-  assign io_out_bits_2_bits_inst = fwd_2 ? _GEN_8 : 32'h0;	// <stdin>:1558:51, :1849:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
-  assign io_out_bits_2_bits_rs1 = fwd_2 ? _GEN_9 : 32'h0;	// <stdin>:1558:51, :1849:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
-  assign io_out_bits_2_bits_rs2 = fwd_2 ? _GEN_5[idx_2[1:0]] : 32'h0;	// <stdin>:1558:51, :1849:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :34:42, :40:24, :42:36, :77:{16,33}, :80:35
+  assign io_out_bits_2_bits_inst = fwd_2 ? _GEN_8 : 32'h0;	// <stdin>:7315:51, :7606:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
+  assign io_out_bits_2_bits_rs1 = fwd_2 ? _GEN_9 : 32'h0;	// <stdin>:7315:51, :7606:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
+  assign io_out_bits_2_bits_rs2 = fwd_2 ? _GEN_5[idx_2[1:0]] : 32'h0;	// <stdin>:7315:51, :7606:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :34:42, :40:24, :42:36, :77:{16,33}, :80:35
   assign io_out_bits_3_valid = fwd_3;	// src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :77:{16,33}
-  assign io_out_bits_3_bits_inst = fwd_3 ? _GEN_10 : 32'h0;	// <stdin>:1558:51, :1849:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
-  assign io_out_bits_3_bits_rs1 = fwd_3 ? _GEN_11 : 32'h0;	// <stdin>:1558:51, :1849:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
-  assign io_out_bits_3_bits_rs2 = fwd_3 ? _GEN_5[idx_3[1:0]] : 32'h0;	// <stdin>:1558:51, :1849:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :34:42, :40:24, :42:36, :77:{16,33}, :80:35
+  assign io_out_bits_3_bits_inst = fwd_3 ? _GEN_10 : 32'h0;	// <stdin>:7315:51, :7606:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
+  assign io_out_bits_3_bits_rs1 = fwd_3 ? _GEN_11 : 32'h0;	// <stdin>:7315:51, :7606:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :42:36, :77:{16,33}, :80:35
+  assign io_out_bits_3_bits_rs2 = fwd_3 ? _GEN_5[idx_3[1:0]] : 32'h0;	// <stdin>:7315:51, :7606:51, src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :34:42, :40:24, :42:36, :77:{16,33}, :80:35
   assign io_trace_valid = inRange & alone & isTrace_layerCapture & ~io_flushing;	// src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :32:34, :71:33, :82:39, :94:34, :106:{31,40,51}
   assign io_trace_bits_swTag = ctrlRs1;	// src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :62:{26,32}
   assign io_idle = ~active;	// src/queen/scala/main/QueenEndpointCtrl.scala:10:7, :24:33, :29:20

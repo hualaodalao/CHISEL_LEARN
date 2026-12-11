@@ -305,7 +305,7 @@ class QueenQrdTrackerSpec extends AnyFlatSpec with Matchers with ChiselSim {
     }
 
     it should "report used and stop at the configured depth" in {
-        val cfg = QueenConfig(qrdDepth = 3)
+        val cfg = QueenConfig(qrdDepth = 3, loopParticipants = 1)
         simulate(new QueenQrdTracker(cfg)) { dut =>
             val d = new Driver(dut, cfg)
             d.cycle(d.alloc(0 -> Entry(0x800, 1, 0), 1 -> Entry(0x804, 2, 0), 2 -> Entry(0x808, 3, 0)))
@@ -322,7 +322,7 @@ class QueenQrdTrackerSpec extends AnyFlatSpec with Matchers with ChiselSim {
 
     for (depth <- Vector(1, 2, 5, 16)) {
         it should s"match an ordered software model with depth $depth under random traffic" in {
-            val cfg = QueenConfig(qrdDepth = depth)
+            val cfg = QueenConfig(qrdDepth = depth, loopParticipants = 1)
             simulate(new QueenQrdTracker(cfg)) { dut =>
                 val d = new Driver(dut, cfg)
                 val rng = new Random(3100 + depth)

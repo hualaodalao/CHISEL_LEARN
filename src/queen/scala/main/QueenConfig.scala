@@ -21,6 +21,8 @@ case class QueenConfig(
     val timelineCount: Int = 8,
     // 系统内 QRD 总数上限：已 accept 但仍在队列里未执行 + 执行中 + 已应答未退休，都各占一个槽。
     val qrdDepth: Int = 16,
+    // 单条队列循环块里可配的步进项个数；一轮 rd/wr 相各最多发这么多条设备寄存器访问。
+    val loopParticipants: Int = 4,
     // QueenMemMaster 在途表的槽数：同一时刻可接受的 POLL_EQ/ATOMIC_RMW 请求数上限。
     val memInflightDepth: Int = 8,
     val memDataBits: Int = 256,
@@ -31,6 +33,11 @@ case class QueenConfig(
     require(xlen == 32, s"QueenConfig: 数据通路固定 32 位，xlen($xlen) 须为 32")
     require(instructionLanes >= 1)
     require(qrdDepth >= 1)
+    require(loopParticipants >= 1 && loopParticipants <= 16,
+        s"QueenConfig: loopParticipants($loopParticipants) 须在 1..16")
+    // 一轮读回相会同时挂出 loopParticipants 笔设备读，必须装得进在途表。
+    require(qrdDepth >= loopParticipants,
+        s"QueenConfig: qrdDepth($qrdDepth) 须 >= loopParticipants($loopParticipants)")
     require(memInflightDepth >= 1)
     require(flushQuietCycles >= 1)
     require(cmdRingDepth >= 2)
@@ -40,9 +47,9 @@ case class QueenConfig(
         s"QueenConfig: queueWriteInflight($queueWriteInflight) 须在 1..16")
     require(trapCauseWidth >= 4)
     require(faultCodeWidth >= 1)
-    // 当前定义 kind 0..5，至少要装得下 5。
+    // 当前定义 kind 0..6，至少要装得下 6。
     require(faultKindWidth >= 3,
-        s"QueenConfig: faultKindWidth($faultKindWidth) 须 >= 3 以容纳 kind 0..5")
+        s"QueenConfig: faultKindWidth($faultKindWidth) 须 >= 3 以容纳 kind 0..6")
     require(eventGroupCount == 32, "QueenConfig: hwSignal.group 为 5-bit，事件组固定 32")
     require(timelineCount == 8, "QueenConfig: hwSignal.timeline 为 3-bit，时间线固定 8")
     require(nativeLanes >= 0)

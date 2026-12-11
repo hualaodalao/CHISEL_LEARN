@@ -17,16 +17,52 @@
     `define ASSERT_VERBOSE_COND_ 1
   `endif // ASSERT_VERBOSE_COND
 `endif // not def ASSERT_VERBOSE_COND_
-module Queen_QueenMemMaster_Verification_Assert();	// src/queen/scala/main/QueenMemMaster.scala:53:11
-  `ifndef SYNTHESIS	// src/queen/scala/main/QueenMemMaster.scala:53:11
-    always @(posedge Queen_QueenMemMaster.clock) begin	// src/queen/scala/main/QueenMemMaster.scala:25:7, :53:11
+module Queen_QueenMemMaster_Verification_Assert();	// src/queen/scala/main/QueenMemMaster.scala:191:11
+  `ifndef SYNTHESIS	// src/queen/scala/main/QueenMemMaster.scala:189:11
+    always @(posedge Queen_QueenMemMaster.clock) begin	// src/queen/scala/main/QueenMemMaster.scala:22:7, :189:11
+      automatic logic [7:0] _GEN;	// src/queen/scala/main/QueenMemMaster.scala:185:50
+      automatic logic [7:0] _GEN_0;	// src/queen/scala/main/QueenMemMaster.scala:188:50
+      _GEN =
+        {{Queen_QueenMemMaster.entries_7_rdPend},
+         {Queen_QueenMemMaster.entries_6_rdPend},
+         {Queen_QueenMemMaster.entries_5_rdPend},
+         {Queen_QueenMemMaster.entries_4_rdPend},
+         {Queen_QueenMemMaster.entries_3_rdPend},
+         {Queen_QueenMemMaster.entries_2_rdPend},
+         {Queen_QueenMemMaster.entries_1_rdPend},
+         {Queen_QueenMemMaster.entries_0_rdPend}};	// src/queen/scala/main/QueenMemMaster.scala:54:30, :185:50
       if (~Queen_QueenMemMaster.reset
-          & ~(~Queen_QueenMemMaster.io_memResp_valid
-              | Queen_QueenMemMaster.inflight_io_deq_valid_layerCapture)) begin	// src/queen/scala/main/QueenMemMaster.scala:25:7, :26:16, :38:34, :53:{11,12,30}
-        if (`ASSERT_VERBOSE_COND_)	// src/queen/scala/main/QueenMemMaster.scala:53:11
-          $error("Assertion failed: QueenMemMaster: response without an outstanding transaction\n");	// src/queen/scala/main/QueenMemMaster.scala:53:11
-        if (`STOP_COND_)	// src/queen/scala/main/QueenMemMaster.scala:53:11
-          $fatal;	// src/queen/scala/main/QueenMemMaster.scala:53:11
+          & ~(~Queen_QueenMemMaster.io_axi_r_valid
+              | (Queen_QueenMemMaster._rdQ_io_deq_ready_T_layerCapture
+                   ? Queen_QueenMemMaster.rdQ_io_deq_valid_layerCapture
+                   : _GEN[Queen_QueenMemMaster.rSlot_layerCapture]
+                     | Queen_QueenMemMaster.selSlot_layerCapture == Queen_QueenMemMaster.rSlot_layerCapture
+                     & Queen_QueenMemMaster.arFire_layerCapture))) begin	// src/queen/scala/main/QueenMemMaster.scala:22:7, :23:16, :62:64, :163:29, :176:{28,33}, :185:{50,62,72}, :189:{11,12,28,34}, src/utils/Stream/Stream.scala:43:26
+        if (`ASSERT_VERBOSE_COND_)	// src/queen/scala/main/QueenMemMaster.scala:189:11
+          $error("Assertion failed: QueenMemMaster: read response without an outstanding transaction\n");	// src/queen/scala/main/QueenMemMaster.scala:189:11
+        if (`STOP_COND_)	// src/queen/scala/main/QueenMemMaster.scala:189:11
+          $fatal;	// src/queen/scala/main/QueenMemMaster.scala:189:11
+      end
+      _GEN_0 =
+        {{Queen_QueenMemMaster.entries_7_wrPend},
+         {Queen_QueenMemMaster.entries_6_wrPend},
+         {Queen_QueenMemMaster.entries_5_wrPend},
+         {Queen_QueenMemMaster.entries_4_wrPend},
+         {Queen_QueenMemMaster.entries_3_wrPend},
+         {Queen_QueenMemMaster.entries_2_wrPend},
+         {Queen_QueenMemMaster.entries_1_wrPend},
+         {Queen_QueenMemMaster.entries_0_wrPend}};	// src/queen/scala/main/QueenMemMaster.scala:54:30, :188:50
+      if (~Queen_QueenMemMaster.reset
+          & ~(~Queen_QueenMemMaster.io_axi_b_valid
+              | (Queen_QueenMemMaster._wrQ_io_deq_ready_T_layerCapture
+                   ? Queen_QueenMemMaster.wrQ_io_deq_valid_layerCapture
+                   : _GEN_0[Queen_QueenMemMaster.bSlot_layerCapture]
+                     | Queen_QueenMemMaster.selSlot_layerCapture == Queen_QueenMemMaster.bSlot_layerCapture
+                     & Queen_QueenMemMaster.wrIssuedNow_layerCapture))) begin	// src/queen/scala/main/QueenMemMaster.scala:22:7, :23:16, :62:64, :164:29, :177:{28,33}, :184:36, :188:{50,62,72}, :189:11, :191:{11,12,28,34}
+        if (`ASSERT_VERBOSE_COND_)	// src/queen/scala/main/QueenMemMaster.scala:191:11
+          $error("Assertion failed: QueenMemMaster: write response without an outstanding transaction\n");	// src/queen/scala/main/QueenMemMaster.scala:191:11
+        if (`STOP_COND_)	// src/queen/scala/main/QueenMemMaster.scala:191:11
+          $fatal;	// src/queen/scala/main/QueenMemMaster.scala:191:11
       end
     end // always @(posedge)
   `endif // not def SYNTHESIS

@@ -811,7 +811,7 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
         Command(qrd(endpoint, addr, rd), pc = pc)
 
     it should "allocate QRD entries in lane order and map SCHED to source 2" in {
-        val cfg = QueenConfig(qrdDepth = 2)
+        val cfg = QueenConfig(qrdDepth = 2, loopParticipants = 1)
         simulate(new QueenDsaDecoder(cfg)) { dut =>
             val d = new Driver(dut, cfg)
             val reads = Vector(readCmd(3, 0x40, 1, 0x100), readCmd(0, 0x10, 2, 0x104),
@@ -830,7 +830,7 @@ class QueenDsaDecoderSpec extends AnyFlatSpec with Matchers with ChiselSim {
     }
 
     it should "hold back only the QRD lanes when the in-flight table is full" in {
-        val cfg = QueenConfig(qrdDepth = 2)
+        val cfg = QueenConfig(qrdDepth = 2, loopParticipants = 1)
         simulate(new QueenDsaDecoder(cfg)) { dut =>
             val d = new Driver(dut, cfg)
             d.qrdUsed = 2

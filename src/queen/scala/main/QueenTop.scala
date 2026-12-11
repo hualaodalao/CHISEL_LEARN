@@ -50,6 +50,8 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     })
 
     private val decoder = Module(new QueenDsaDecoder(cfg))
+    private val gemmLoop = Module(new QueenLoopReplay(cfg, 0))
+    private val dmaLoop = Module(new QueenLoopReplay(cfg, 1))
     private val gemmSync = Module(new QueenEndpointSync(cfg, 0))
     private val dmaSync = Module(new QueenEndpointSync(cfg, 1))
     private val gemmCtrl = Module(new QueenEndpointCtrl(cfg))
@@ -79,14 +81,38 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     qrd.io.markDummy := flush.io.start
     qrd.io.flushing := flush.io.flushing
     io.asyncRd <> qrd.io.asyncRd
-    qrd.io.resp(0) <> gemmSync.io.resp
-    qrd.io.resp(1) <> dmaSync.io.resp
+    // 循环控制器独占 0x300..0x3FF：执行态期间设备读应答归循环，其余时间归在途表。
+    private val loops = Seq(gemmLoop, dmaLoop)
+    private val syncPts = Seq(gemmSync, dmaSync)
+    for (q <- 0 until 2) {
+        val loop = loops(q)
+        val syncPt = syncPts(q)
+        loop.io.syncResp.valid := syncPt.io.resp.valid && loop.io.active
+        loop.io.syncResp.bits := syncPt.io.resp.bits
+        syncPt.io.resp.ready := Mux(loop.io.active, loop.io.syncResp.ready, qrd.io.resp(q).ready)
+        qrd.io.resp(q).valid := loop.io.resp.valid || (syncPt.io.resp.valid && !loop.io.active)
+        qrd.io.resp(q).bits := Mux(loop.io.resp.valid, loop.io.resp.bits, syncPt.io.resp.bits)
+        loop.io.resp.ready := qrd.io.resp(q).ready
+        loop.io.devPending := syncPt.io.devPending
+        loop.io.abort := schedCtrl.io.loopAbort(q)
+        loop.io.flushing := flush.io.flushing
+    }
     qrd.io.resp(2) <> schedCtrl.io.resp
     gemmSync.io.devResp <> io.gemmResp
     dmaSync.io.devResp <> io.dmaResp
 
-    gemmSync.io.in <> decoder.io.gemm
-    dmaSync.io.in <> decoder.io.dma
+    gemmLoop.io.in <> decoder.io.gemm
+    dmaLoop.io.in <> decoder.io.dma
+    gemmSync.io.in <> gemmLoop.io.out
+    dmaSync.io.in <> dmaLoop.io.out
+    gemmSync.io.pollInterval := schedCtrl.io.pollInterval(0)
+    gemmSync.io.pollTimeout := schedCtrl.io.pollTimeout(0)
+    dmaSync.io.pollInterval := schedCtrl.io.pollInterval(1)
+    dmaSync.io.pollTimeout := schedCtrl.io.pollTimeout(1)
+    schedCtrl.io.loopState := gemmLoop.io.state | dmaLoop.io.state
+    schedCtrl.io.loopLeft(0) := gemmLoop.io.iterLeft
+    schedCtrl.io.loopLeft(1) := dmaLoop.io.iterLeft
+
     gemmCtrl.io.in <> gemmSync.io.out
     dmaCtrl.io.in <> dmaSync.io.out
     gemmAdapter.io.in <> gemmCtrl.io.out
@@ -139,8 +165,8 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     gemmAdapter.io.deviceIdle := io.gemmDeviceIdle
     dmaAdapter.io.deviceIdle := io.dmaDeviceIdle
     private val dispatchIdle = decoder.io.idle &&
-        gemmSync.io.idle && gemmCtrl.io.idle && gemmAdapter.io.idle &&
-        dmaSync.io.idle && dmaCtrl.io.idle && dmaAdapter.io.idle
+        gemmLoop.io.idle && gemmSync.io.idle && gemmCtrl.io.idle && gemmAdapter.io.idle &&
+        dmaLoop.io.idle && dmaSync.io.idle && dmaCtrl.io.idle && dmaAdapter.io.idle
     io.idle := dispatchIdle && schedCtrl.io.idle && qrd.io.idle && mem.io.idle && flush.io.idle
 
     flush.io.trig := schedCtrl.io.flushTrig
@@ -186,6 +212,7 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
     //       3=polling/atomic 内存错误（code 0=总线错误 1=地址未对齐 2=POLL_EQ 超时）
     //       4=QRD 读错误（设备只回一个 err 位，无更多码，code 恒 0）
     //       5=指令队列（code 0=队列访存总线错误 1=基址/容量配置非法）
+    //       6=循环控制器（code 0..7 见 QueenLoopReplay 的 loopErrCode）
     // endpoint: 0=GEMM 1=DMA 2=VPU 3=SCHED
     private case class FaultSrc(cond: Bool, kind: Int, ep: UInt, code: UInt)
     // cfgErr 是电平：软件把配置改坏的那一刻报一次，改好之前持续为 1 会让 fault 无法被清除。
@@ -203,9 +230,11 @@ class QueenTop(val cfg: QueenConfig = QueenConfig()) extends Module {
             io.vpuCompletion.bits.code),
         FaultSrc(io.gemmWrErr.asUInt.orR, 1, 0.U, 0.U(cfg.faultCodeWidth.W)),
         FaultSrc(io.dmaWrErr.asUInt.orR, 1, 1.U, 0.U(cfg.faultCodeWidth.W)),
-        FaultSrc(gemmSync.io.wrErr, 1, 0.U, 0.U(cfg.faultCodeWidth.W)),
-        FaultSrc(dmaSync.io.wrErr, 1, 1.U, 0.U(cfg.faultCodeWidth.W)),
+        FaultSrc(gemmLoop.io.wrErr, 1, 0.U, 0.U(cfg.faultCodeWidth.W)),
+        FaultSrc(dmaLoop.io.wrErr, 1, 1.U, 0.U(cfg.faultCodeWidth.W)),
         FaultSrc(schedCtrl.io.wrErr.asUInt.orR, 1, 3.U, 0.U(cfg.faultCodeWidth.W)),
+        FaultSrc(gemmLoop.io.loopErr, 6, 0.U, gemmLoop.io.loopErrCode.pad(cfg.faultCodeWidth)),
+        FaultSrc(dmaLoop.io.loopErr, 6, 1.U, dmaLoop.io.loopErrCode.pad(cfg.faultCodeWidth)),
         pollFault(gemmSync, gemmMemErr, 0),
         pollFault(dmaSync, dmaMemErr, 1),
         // QRD 在途表的来源编码 2 是 SCHED，fault endpoint 编码里 SCHED 是 3。

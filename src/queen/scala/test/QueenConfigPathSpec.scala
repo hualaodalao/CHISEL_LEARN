@@ -690,7 +690,7 @@ class QueenConfigPathSpec extends AnyFlatSpec with Matchers with ChiselSim {
     it should "return err with a sentinel writeback for a read outside the device register window" in {
         simulate(new QueenConfigPathDut(cfg, rcfg)) { dut =>
             val d = new Driver(dut)
-            // 0x300..0x3FF 已由 Queen 自己的端点窗口接管；0x320 是留给循环参数的保留段，Queen 直接回 err。
+            // 0x320 落在 GEMM 循环块的保留偏移上：循环控制器就地回 err，不转发给设备。
             d.offer(0 -> qrd(Gemm, 0x320, 5, pc = 0xd00))
             d.settle()
             d.asyncWrites shouldBe Vector((5, BigInt("deadbeef", 16)))

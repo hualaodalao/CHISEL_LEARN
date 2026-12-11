@@ -10,7 +10,7 @@
 
 范围：只覆盖 `QueenCmdQueueMem`（GEMM/DMA 两条内存队列）的**队列项编码**、**写侧打包/封口**、**读侧在途深度**，以及为支撑读侧 outstanding 必须同步改的 `QueenMemArbiter` 在途额度、`QueenConfig` 新参数、`QueenSchedCtrl` 超时寄存器。**不改**指令编码、不改 SCHED 端点通路（SCHED 不走内存队列）、不改下游三个模块的接口。
 
-对应关系：本计划是 `2026-12-08_queen_hive_control_plane_opt.md` 中 **T-2（队列项写入内存的格式紧凑化，D-4 第二阶段）** 与 **T-5（读侧预取）** 的具体化。计划批准后需回写该文档的 T-2 / D-4 / D-20 行状态。
+对应关系：本计划是 `2026-12-08_queen_hive_control_plane_opt.md` 中 **T-2（队列项写入内存的格式紧凑化，D-4 第二阶段）** 的具体化，并顺带把 T-5 中「顺序 outstanding」那部分落成 `queueReadOutstanding`；T-5 的**乱序预取**已于 2026-12-11 裁定不做，本计划不含乱序部分。计划批准后需回写该文档的 T-2 / D-4 / D-20 行状态（已完成）。
 
 ### 0.2 章节导航
 
@@ -37,7 +37,7 @@
 | `阻塞` | 依赖外部确认，不能开工 |
 | `暂缓` | 明确推迟，不在本轮 |
 
-**本计划当前状态：`已实施`（阶段 A..E 全部落地，`*Queen*` 214 项全绿）。§5 裁定项已全部关闭并按裁定实现：P-1（16 bit 包头）、P-2（接受 QRD 密度代价）、P-3（单个 8 bit 超时寄存器 `0x79`）、P-4（0 = 不等待）、P-5（`RUN` 与 `QRD` 都当拍封口）、P-6（保留 `QRD` 的 `rd`）、P-7（槽缓冲深度 8、不跨包）、P-8（读 outstanding 默认 8、上限 64）、P-9（写侧在途上限改为 config `queueWriteInflight`，默认 2）、P-10（`cmdRingDepth` 默认 32）、P-11（读在途数暴露进 `Q_OSTATE`）、P-12（保留 endpoint）、P-13（包头保留位恒 0）。实施中相对计划的三处偏离：① 阶段 D 顺带修了解码器的合法性折叠——openGroup 改为按「这批命令本身」折叠而非按本拍是否 fire，否则资源反压会让排在开组写后面的 `RUN` 被误报成空组 trap；② 读侧 AR 条件由计划的 `rdInflight < N && pktQ.io.enq.ready` 收紧为 `rdInflight + pktQ.count < N`，否则包缓冲会溢出；③ 容量必须在 admit 时就按包预约，计划原先设想在封口时 stall，实测会死锁。**
+**本计划当前状态：`已实施`（阶段 A..E 全部落地；此后 Q-6 循环机制又新增 14 项用例，`*Queen*` 共 228 项）。§5 裁定项已全部关闭并按裁定实现：P-1（16 bit 包头）、P-2（接受 QRD 密度代价）、P-3（单个 8 bit 超时寄存器 `0x79`）、P-4（0 = 不等待）、P-5（`RUN` 与 `QRD` 都当拍封口）、P-6（保留 `QRD` 的 `rd`）、P-7（槽缓冲深度 8、不跨包）、P-8（读 outstanding 默认 8、上限 64）、P-9（写侧在途上限改为 config `queueWriteInflight`，默认 2）、P-10（`cmdRingDepth` 默认 32）、P-11（读在途数暴露进 `Q_OSTATE`）、P-12（保留 endpoint）、P-13（包头保留位恒 0）。实施中相对计划的三处偏离：① 阶段 D 顺带修了解码器的合法性折叠——openGroup 改为按「这批命令本身」折叠而非按本拍是否 fire，否则资源反压会让排在开组写后面的 `RUN` 被误报成空组 trap；② 读侧 AR 条件由计划的 `rdInflight < N && pktQ.io.enq.ready` 收紧为 `rdInflight + pktQ.count < N`，否则包缓冲会溢出；③ 容量必须在 admit 时就按包预约，计划原先设想在封口时 stall，实测会死锁。**
 
 ---
 
@@ -226,7 +226,7 @@ wrQ    B 响应配对 FIFO，深度 W = cfg.queueWriteInflight
 
 ### 3.3 超时寄存器
 
-建议放在 SCHED 地址空间 `0x79`（当前为保留区，`queenISA.md` 第 2.4 节保留行 `0x79..0x3FF`）。**只用一个 8 bit 寄存器，两条队列共用**（已裁定）；`0x7A` 保持保留。
+建议放在 SCHED 地址空间 `0x79`（当前为保留区，`queenISA.md` 第 2.4 节保留行 `0x79..0x3FF`）。**只用一个 8 bit 寄存器，两条队列共用**（已裁定）；`0x7A..0x7D` **自 2026-12-11 起由 Q-6 循环机制占用**（`0x7A LOOP_STATE`、`0x7B/0x7C LOOP_LEFT_*`、`0x7D LOOP_ABORT`，已实施）。
 
 | 地址 | 名称 | 读写 | 说明 |
 | :--- | :--- | :--- | :--- |
@@ -234,7 +234,7 @@ wrQ    B 响应配对 FIFO，深度 W = cfg.queueWriteInflight
 
 访问方式与 `0x70..0x73` 一致：**只能由 `QWR1` 写**（`QueenSchedCtrl.qwr1` 需加 `0x79`，[QueenSchedCtrl.scala:97](file:///Users/wangliutailong/Qoder_Proj/Chisel_Learn/src/queen/scala/main/QueenSchedCtrl.scala#L97)），读通路加 `isQPackTimeout`；**不随 flush 复位**（配置类寄存器，与 `Q_BASE_*`/`Q_CAP_*` 一致）。位宽 8 bit（0..255），复位值 8。
 
-两条队列共用一个超时值意味着不能分别调优；实测若发现两条队列的最优超时差异明显，再拆成两个寄存器（`0x79`/`0x7A`）。
+两条队列共用一个超时值意味着不能分别调优；实测若发现两条队列的最优超时差异明显，再拆成两个寄存器——但 `0x7A..0x7D` 已被循环机制占用，只能落在 `0x7E`/`0x7F`。
 
 ### 3.4 准入与容量口径
 
@@ -303,7 +303,7 @@ wrQ    B 响应配对 FIFO，深度 W = cfg.queueWriteInflight
 | :--- | :--- | :--- | :--- |
 | P-1 | 包头 16 bit vs 0 bit 包头 + 槽内 1 bit valid | **已裁定：16 bit 包头** | 代价是 `2×QWR2 + 2×QWR1` 放不下，用户已确认接受（§2.5） |
 | P-2 | 取消 type3 后 `QRD` 占 48 bit 槽、浪费 28 bit | **已裁定：接受** | 单包最多 5 条 `QRD`（原 32 bit 槽 8 条），用户已确认接受（§2.5） |
-| P-3 | `PACK_TIMEOUT` 寄存器 | **已裁定：单个 `0x79 Q_PACK_TIMEOUT`，8 bit，两条队列共用**，QWR1-only，复位 8，不随 flush 复位 | `0x7A` 保持保留；两条队列不能分别调超时 |
+| P-3 | `PACK_TIMEOUT` 寄存器 | **已裁定：单个 `0x79 Q_PACK_TIMEOUT`，8 bit，两条队列共用**，QWR1-only，复位 8，不随 flush 复位 | `0x7A..0x7D` 已被 Q-6 循环机制占用；两条队列不能分别调超时 |
 | P-4 | `PACK_TIMEOUT = 0` 的语义 | **已裁定：0 = 不等待**（立即封口） | 不加 `cfgErr` 判据 |
 | P-5 | 边界槽是否立即封口 | **已裁定：`RUN` 与 `QRD` 都当拍封口** | 边界槽恒为包内最后一个槽；`QRD` 立即封口避免拉长 CPU 阻塞时间 |
 | P-6 | `QRD` 槽是否省 `rd` | **已裁定：保留** | 在途表已在 accept 时存 `rdIndex`，下游不读 `rd`；省不到槽宽 |
@@ -364,7 +364,7 @@ wrQ    B 响应配对 FIFO，深度 W = cfg.queueWriteInflight
 8. **重打包**：5 个 type2 槽的包产生 2 个输出拍（4 + 1）；包内槽用完时不足 4 条的槽位 `valid = 0`；组不跨包。
 9. **flush**：未封口的累加器与 `entQ` 丢弃；已发 AW/W 的突发发完；在途 R 响应吞掉；预取未消费的包丢弃；flush 后 `idle` 为真且 `deadWr/deadRd` 归零。
 10. **容量 / 对齐**：基址 32 字节对齐检查、`cap` 越界、`cap = 0` 不准入；`admit` 在最坏批次下不越过 `cap`。
-11. **寄存器**：`0x78` 读回 `{rdOutstanding, wrOutstanding, empty}`（位宽 = `cfg.qStateWidth`）；`0x79` 读回 `Q_PACK_TIMEOUT`，QWR1 可写、QWR2 写报 `wrErr`；`0x7A` 读回 `err=1`/`data=0`。
+11. **寄存器**：`0x78` 读回 `{rdOutstanding, wrOutstanding, empty}`（位宽 = `cfg.qStateWidth`）；`0x79` 读回 `Q_PACK_TIMEOUT`，QWR1 可写、QWR2 写报 `wrErr`；`0x7A..0x7D` 是循环状态与终止寄存器（见 `2026-12-11_queen_loop_mechanism_opt.md` §3.8）。
 12. **回归**：`*Queen*` 全量绿（当前基线 206 项）。
 
 ### 6.4 非目标
@@ -406,3 +406,4 @@ wrQ    B 响应配对 FIFO，深度 W = cfg.queueWriteInflight
 | 2026-12-10 | 第五轮裁定落地，**§5 裁定项全部关闭**：**P-9 写侧在途上限改为 config `queueWriteInflight`（默认 2，`require(1..16)`）**，与读侧对称——`wrQ` 深度、`deadWr`/`wrOutstanding` 位宽、仲裁器 `bOrder`（4 → `2W`）与 `awOrder`（`memInflightDepth + 4` → `memInflightDepth + 2W`）随之参数化，**`pktQ` 深度固定 2 不随 W 放大**（§3.1 写明写侧调大代价远小于读侧）；**P-11 `Q_OSTATE` 扩位暴露读在途数**（§4.4 给出 `{rdOutstanding, wrOutstanding, empty}` 布局，位宽 = `1 + log2Ceil(W+1) + log2Ceil(N+1)`，`QueenConfig` 加 `def qStateWidth`，`QueenDsaDecoder`/`QueenSchedCtrl` 的 `qState` 由 3 bit 改为参数化位宽）；确认 `isQOstate` 只解码 `0x78`，`0x79` 空闲故超时寄存器不冲突；§6.2 / §6.3 / §7 R-10 同步；验收点新增「写侧在途上限」与「寄存器」两条 |
 | 2026-12-10 | **阶段 A..E 全部落地并转「已实施」**：A（槽编解码 + 16 bit 包头 + 写侧打包/封口/超时 + 容量与对齐口径）、B（读侧 outstanding + `QueenMemArbiter.rOrder` 扩深 + 读侧解析器 `grpBase` 前进修复）、C（`QueenSchedCtrl` `0x79` + `QueenTop`/`QueenDsaDecoder` 连线 + `qState` 位宽 + `packTimeout` 改 IO）、D（解码器准入口径 + 测试参考模型同步，含 openGroup 折叠不再依赖本拍 fire 的合法性修正）、E（`spec.md` 升 `v11.0.0`、`queenISA.md` §2.4、`queenHarewareInterface.md` 第 4/15 章、`2026-12-08` opt 的 T-2/D-4/D-7/D-20 行与修订记录）。`QueenCmdQueueMemSpec` 15 项、`QueenSchedCtrlSpec` 16 项、`QueenDsaDecoderSpec` 18 项，`*Queen*` 合计 214 项全绿。三处偏离记在 §0.3 状态行 |
 | 2026-12-10 | 第四轮裁定落地：**P-5 `QRD` 也当拍封口**（§3.2 封口条件 3 改为「`RUN` 或 `QRD`」，并写明 `QRD` 的理由是它同样要等读侧执行完才经 `asyncRd` 应答）；P-4 确认 0 = 不等待；P-6 保留 `QRD` 的 `rd`；P-7 确认槽缓冲深度 8、不跨包；**P-8 上限由 16 放宽到 64**（`require(>= 1 && <= 64)`，代价是包缓冲 `N × 256 bit`，新增 R-10，R-5 改为按 `2N` 表述）；P-10 确认 `cmdRingDepth` 默认 32；新增 §5.1 解释 P-9（`wrInflight` 写侧在途上限，建议保持 2）与 P-11（`0x78 Q_OSTATE` 调试寄存器，建议不动），两者仍待确认；§0.3 状态行更新 |
+| 2026-12-11 | Q-6 循环机制占用 SCHED `0x7A..0x7D`（`LOOP_STATE`/`LOOP_LEFT_GEMM`/`LOOP_LEFT_DMA`/`LOOP_ABORT`），本文件 P-3 的「`0x7A` 保持保留」与「拆成 `0x79`/`0x7A`」的备选路径相应作废 |

@@ -840,7 +840,7 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
     }
 
     it should "keep a queued QRD in the in-flight table until it executes" in {
-        val cfg = QueenConfig(qrdDepth = 2)
+        val cfg = QueenConfig(qrdDepth = 2, loopParticipants = 1)
         simulate(new QueenTop(cfg)) { dut =>
             val d = new Driver(dut, cfg)
             // WAIT 永不满足：两条 GEMM 读都停在队列里未执行，但已各占一个在途槽。
@@ -950,19 +950,121 @@ class QueenTopSpec extends AnyFlatSpec with Matchers with ChiselSim {
         }
     }
 
-    it should "answer the per-queue POLL_INTERVAL window read without reaching the device" in {
+    it should "program the GEMM loop block and read it back without reaching the device" in {
         val cfg = QueenConfig()
         simulate(new QueenTop(cfg)) { dut =>
             val d = new Driver(dut, cfg)
-            d.offer(0 -> qwr1(Gemm, 0x300, 3, pc = 0x250), 1 -> qwr1(Gemm, 0, 0x33, pc = 0x254),
-                2 -> run(Gemm, 0, pc = 0x258))
+            d.offer(0 -> qwr1(Gemm, 0x300, 3, pc = 0x250), 1 -> qwr1(Gemm, 0x302, 2, pc = 0x254),
+                2 -> qwr1(Gemm, 0x308, 0x40, pc = 0x258), 3 -> qwr1(Gemm, 0x309, 1, pc = 0x25c))
             d.settle()
-            d.offer(0 -> qrd(Gemm, 0x300, 6, pc = 0x260), 1 -> qwr1(Gemm, 0, 0x44, pc = 0x264),
-                2 -> run(Gemm, 0, pc = 0x268))
+            d.offer(0 -> qrd(Gemm, 0x300, 6, pc = 0x260), 1 -> qrd(Gemm, 0x302, 7, pc = 0x264),
+                2 -> qrd(Gemm, 0x308, 8, pc = 0x268), 3 -> qrd(Gemm, 0x309, 9, pc = 0x26c))
             d.settle()
-            d.asyncWrites shouldBe Vector((6, BigInt(3)))
+            d.asyncWrites shouldBe Vector((6, BigInt(3)), (7, BigInt(2)),
+                (8, BigInt(0x40)), (9, BigInt(1)))
+            d.gemmBeats shouldBe empty
+            d.dmaBeats shouldBe empty
             dut.io.faultValid.expect(false.B)
             d.traps shouldBe empty
+        }
+    }
+
+    it should "latch a write to the other queue's loop block as a kind-1 fault" in {
+        val cfg = QueenConfig()
+        simulate(new QueenTop(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            // 队列只在含 RUN/QRD 边界槽的包上推进读指针，末尾补一条本块读把配置包提交出去。
+            d.offer(0 -> qwr1(Gemm, 0x340, 3, pc = 0x270), 1 -> qrd(Gemm, 0x300, 20, pc = 0x274))
+            d.settle()
+            dut.io.faultValid.expect(true.B)
+            dut.io.faultKind.expect(1.U)
+            dut.io.faultEndpoint.expect(Gemm.U)
+            dut.io.faultCode.expect(0.U)
+            d.gemmBeats shouldBe empty
+            d.asyncWrites shouldBe Vector((20, BigInt(0)))
+        }
+    }
+
+    it should "latch a write to a reserved loop-block offset as a kind-6 fault" in {
+        val cfg = QueenConfig()
+        simulate(new QueenTop(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            d.offer(0 -> qwr1(Gemm, 0x305, 3, pc = 0x274), 1 -> qrd(Gemm, 0x300, 21, pc = 0x278))
+            d.settle()
+            dut.io.faultValid.expect(true.B)
+            dut.io.faultKind.expect(6.U)
+            dut.io.faultEndpoint.expect(Gemm.U)
+            dut.io.faultCode.expect(2.U)
+            d.gemmBeats shouldBe empty
+        }
+    }
+
+    it should "run a GEMM loop end to end, reading back and writing back the stepped register" in {
+        val cfg = QueenConfig()
+        simulate(new QueenTop(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            d.offer(0 -> qwr1(Gemm, 0x300, 2, pc = 0x280), 1 -> qwr1(Gemm, 0x302, 1, pc = 0x284),
+                2 -> qwr1(Gemm, 0x308, 0x40, pc = 0x288), 3 -> qrd(Gemm, 0x300, 6, pc = 0x28c))
+            d.offer(0 -> qwr1(Gemm, 0x309, 1, pc = 0x290), 1 -> qrd(Gemm, 0x302, 7, pc = 0x294))
+            d.settle()
+            d.offer(0 -> qwr1(Gemm, 0x301, 1, pc = 0x298), 1 -> qrd(Gemm, 0x300, 8, pc = 0x29c))
+            var guard = 0
+            while (d.gemmBeats.flatten.size < 1 && guard < 80) { d.step(); guard += 1 }
+            d.resp(gemm = Some((BigInt(0x100), false)))
+            guard = 0
+            while (d.gemmBeats.flatten.size < 3 && guard < 80) { d.step(); guard += 1 }
+            d.resp(gemm = Some((BigInt(0x200), false)))
+            d.settle()
+            d.gemmBeats.flatten shouldBe Vector(
+                expected(qrd(Gemm, 0x40, 0)), expected(qwr1(Gemm, 0x40, 0x101)),
+                expected(qrd(Gemm, 0x40, 0)), expected(qwr1(Gemm, 0x40, 0x201)))
+            dut.io.faultValid.expect(false.B)
+            d.asyncWrites shouldBe Vector((6, BigInt(2)), (7, BigInt(1)), (8, BigInt(2)))
+        }
+    }
+
+    it should "expose a running loop's state and remaining iterations through SCHED" in {
+        val cfg = QueenConfig()
+        simulate(new QueenTop(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            d.offer(0 -> qwr1(Gemm, 0x300, 4, pc = 0x2a0), 1 -> qwr1(Gemm, 0x302, 1, pc = 0x2a4),
+                2 -> qwr1(Gemm, 0x308, 0x40, pc = 0x2a8), 3 -> qrd(Gemm, 0x300, 6, pc = 0x2ac))
+            d.offer(0 -> qwr1(Gemm, 0x309, 1, pc = 0x2b0), 1 -> qrd(Gemm, 0x302, 7, pc = 0x2b4))
+            d.settle()
+            d.offer(0 -> qwr1(Gemm, 0x301, 1, pc = 0x2b8), 1 -> qrd(Gemm, 0x300, 8, pc = 0x2bc))
+            var guard = 0
+            while (d.gemmBeats.flatten.size < 1 && guard < 80) { d.step(); guard += 1 }
+            // 读回在途：LOOP_STATE 的 bit0（执行中）与 bit4（读回在途），LOOP_LEFT 停在 4。
+            d.offer(0 -> qrd(Sched, 0x7a, 10, pc = 0x2c0), 1 -> qrd(Sched, 0x7b, 11, pc = 0x2c4))
+            d.settle()
+            d.asyncWrites shouldBe Vector((6, BigInt(4)), (7, BigInt(1)), (8, BigInt(4)),
+                (10, BigInt(0x11)), (11, BigInt(4)))
+            d.gemmBeats.flatten shouldBe Vector(expected(qrd(Gemm, 0x40, 0)))
+        }
+    }
+
+    it should "program the poll interval and timeout through the SCHED registers" in {
+        val cfg = QueenConfig()
+        simulate(new QueenTop(cfg)) { dut =>
+            val d = new Driver(dut, cfg)
+            d.offer(0 -> qwr1(Sched, 0x02, 5, pc = 0x2c0), 1 -> qwr1(Sched, 0x03, 9, pc = 0x2c4),
+                2 -> qwr1(Sched, 0x04, 6, pc = 0x2c8), 3 -> qwr1(Sched, 0x05, 10, pc = 0x2cc))
+            d.settle()
+            d.offer(0 -> qrd(Sched, 0x02, 12, pc = 0x2d0), 1 -> qrd(Sched, 0x03, 13, pc = 0x2d4),
+                2 -> qrd(Sched, 0x04, 14, pc = 0x2d8), 3 -> qrd(Sched, 0x05, 15, pc = 0x2dc))
+            d.settle()
+            d.asyncWrites shouldBe Vector((12, BigInt(5)), (13, BigInt(9)),
+                (14, BigInt(6)), (15, BigInt(10)))
+            dut.io.faultValid.expect(false.B)
+            // 间隔写 0 会让 POLL_EQ 退化成每拍重试：判非法并保留原值。
+            d.offer(0 -> qwr1(Sched, 0x02, 0, pc = 0x2e0))
+            d.settle()
+            dut.io.faultValid.expect(true.B)
+            dut.io.faultKind.expect(1.U)
+            dut.io.faultEndpoint.expect(Sched.U)
+            d.offer(0 -> qrd(Sched, 0x02, 16, pc = 0x2e4))
+            d.settle()
+            d.asyncWrites.last shouldBe (16, BigInt(5))
         }
     }
 }

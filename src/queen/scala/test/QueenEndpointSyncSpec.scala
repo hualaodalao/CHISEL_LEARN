@@ -23,10 +23,8 @@ class QueenEndpointSyncSpec extends AnyFlatSpec with Matchers with ChiselSim {
         def set: Boolean = ((inst >> 25) & 1) == 1
         def addr: Int = ((inst >> 20) & 1023).toInt
         def regBase: Int = ((((inst >> 11) & 1) << 5) | ((inst >> 25) & 31)).toInt
-        // 本级消费的同步命令与 Queen 内部寄存器窗口访问。
-        def isSync: Boolean =
-            (funct3 == 3 && Set(3, 4, 6, 8).contains(cmd)) ||
-                ((funct3 == 1 || funct3 == 2) && addr >= 0x300)
+        // 本级消费的同步命令；0x300..0x3FF 的窗口访问由上游 QueenLoopReplay 拦截，到不了这里。
+        def isSync: Boolean = funct3 == 3 && Set(3, 4, 6, 8).contains(cmd)
     }
 
     private def ep(e: Int) = BigInt(e) << 30
@@ -79,12 +77,12 @@ class QueenEndpointSyncSpec extends AnyFlatSpec with Matchers with ChiselSim {
         var forwarded = Vector.empty[Vector[Cmd]]
         var retired = Vector.empty[Cmd]
         var resps = Vector.empty[(BigInt, Boolean)]
-        var wrErrs = 0
         var addrErrs = 0
         var timeouts = 0
         var memReqs = Vector.empty[(Int, BigInt, BigInt)]
-        var pollInterval = BigInt(8)
-        var pollTimeoutReg = BigInt(0)
+        // poll 配置由 SCHED 寄存器给出，本级只读。
+        var pollIntervalIn = BigInt(8)
+        var pollTimeoutIn = BigInt(0)
         var outReady = true
         var memReqReady = true
         var memInflight = 0
@@ -113,6 +111,8 @@ class QueenEndpointSyncSpec extends AnyFlatSpec with Matchers with ChiselSim {
         dut.io.rdData.valid.poke(false.B)
         dut.io.rdData.bits.poke(0.U)
         dut.io.memUsed.poke(0.U)
+        dut.io.pollInterval.poke(pollIntervalIn.U)
+        dut.io.pollTimeout.poke(pollTimeoutIn.U)
         dut.io.flushing.poke(false.B)
         dut.reset.poke(true.B)
         dut.clock.step(2)
@@ -122,13 +122,6 @@ class QueenEndpointSyncSpec extends AnyFlatSpec with Matchers with ChiselSim {
             commands.foldLeft(Vector.fill[Option[Cmd]](lanes)(None)) {
                 case (v, (i, c)) => v.updated(i, Some(c))
             }
-
-        private def localRead(addr: Int): (BigInt, Boolean) = {
-            val own = ((addr >> 4) & 0xf) == q
-            if (own && (addr & 0xf) == 0) (pollInterval, false)
-            else if (own && (addr & 0xf) == 1) (pollTimeoutReg, false)
-            else (BigInt(0), true)
-        }
 
         def pollWaiting: Boolean = pollBusy && pollWait
         def pollExpected: BigInt = pollExp
@@ -150,6 +143,8 @@ class QueenEndpointSyncSpec extends AnyFlatSpec with Matchers with ChiselSim {
             dut.io.out.ready.poke(outReady.B)
             dut.io.memReq.ready.poke(memReqReady.B)
             dut.io.memUsed.poke(memInflight.U)
+            dut.io.pollInterval.poke(pollIntervalIn.U)
+            dut.io.pollTimeout.poke(pollTimeoutIn.U)
             dut.io.rdData.valid.poke(rdDataNext.nonEmpty.B)
             dut.io.rdData.bits.poke(rdDataNext.getOrElse(BigInt(0)).U)
             dut.io.devResp.valid.poke(devRespNext.nonEmpty.B)
@@ -195,8 +190,6 @@ class QueenEndpointSyncSpec extends AnyFlatSpec with Matchers with ChiselSim {
             val fwdQrd = fwd.zip(cand).count { case (f, c) => f && c.exists(_.funct3 == 2) }
 
             val head = if (alone) Some(cand(firstSyncIdx).get) else None
-            val isQrd = head.exists(_.funct3 == 2)
-            val isQwr1 = head.exists(_.funct3 == 1)
             val isSignalEvent = head.exists(c => c.funct3 == 3 && c.cmd == 4)
             val isSignalTimeline = head.exists(c => c.funct3 == 3 && c.cmd == 3)
             val isPoll = head.exists(c => c.funct3 == 3 && c.cmd == 6)
@@ -219,24 +212,11 @@ class QueenEndpointSyncSpec extends AnyFlatSpec with Matchers with ChiselSim {
                 }
             }
 
-            val winWr = exec && isQwr1
-            val own = head.exists(c => ((c.addr >> 4) & 0xf) == q)
-            val isIntervalAddr = head.exists(c => own && (c.addr & 0xf) == 0)
-            val isTimeoutAddr = head.exists(c => own && (c.addr & 0xf) == 1)
-            val wrOk = isTimeoutAddr || (isIntervalAddr && head.exists(_.rs1 != 0))
-            dut.io.wrErr.expect((winWr && !wrOk).B)
-            if (winWr && !wrOk) wrErrs += 1
-            if (winWr && isIntervalAddr && head.exists(_.rs1 != 0)) pollInterval = head.get.rs1
-            if (winWr && isTimeoutAddr) pollTimeoutReg = head.get.rs1
-
-            val localReady = exec && isQrd && devPending == 0
             val devRespValid = devRespNext.nonEmpty && devPending != 0 && !flushing
-            dut.io.resp.valid.expect((localReady || devRespValid).B)
-            val expResp =
-                if (localReady) Some(localRead(head.get.addr))
-                else if (devRespValid) devRespNext
-                else None
-            expResp.foreach { case (d, e) =>
+            dut.io.devPending.expect((devPending != 0).B)
+            dut.io.resp.valid.expect(devRespValid.B)
+            if (devRespValid) {
+                val (d, e) = devRespNext.get
                 withClue(s"cycle=$cycleNo resp ") {
                     dut.io.resp.bits.data.expect(d.U)
                     dut.io.resp.bits.err.expect(e.B)
@@ -244,8 +224,8 @@ class QueenEndpointSyncSpec extends AnyFlatSpec with Matchers with ChiselSim {
                 resps = resps :+ ((d, e))
             }
 
-            val interval0 = pollInterval
-            val tReg0 = pollTimeoutReg
+            val interval0 = pollIntervalIn
+            val tReg0 = pollTimeoutIn
             val pBusy0 = pollBusy
             val pWait0 = pollWait
             val pTimer0 = pollTimer
@@ -284,7 +264,6 @@ class QueenEndpointSyncSpec extends AnyFlatSpec with Matchers with ChiselSim {
             val aloneDone =
                 if (isPoll) pollMatch || pollMisalign || pollAbort
                 else if (isAtomic) atomicMisalign || memFire
-                else if (isQrd) localReady
                 else exec
             val advance = inRange && (if (alone) aloneDone
                 else !pBusy0 && (outFire || !outValid))
@@ -410,59 +389,46 @@ class QueenEndpointSyncSpec extends AnyFlatSpec with Matchers with ChiselSim {
         }
     }
 
-    it should "program POLL_INTERVAL and POLL_TIMEOUT through this queue's window" in {
+    it should "take POLL_INTERVAL and POLL_TIMEOUT from the SCHED-provided inputs" in {
         withQueue(Gemm) { d =>
-            d.cycle(Some(d.offer(0 -> qwr1(Gemm, 0x300, 3), 1 -> qwr1(Gemm, 0x301, 20))))
-            d.drain()
-            d.pollInterval shouldBe BigInt(3)
-            d.pollTimeoutReg shouldBe BigInt(20)
-            d.wrErrs shouldBe 0
-            d.forwarded shouldBe empty
-            Vector(0x300, 0x301).foreach { a =>
-                d.cycle(Some(d.offer(0 -> qrd(Gemm, a))))
-                d.drain()
-            }
-            d.resps shouldBe Vector((BigInt(3), false), (BigInt(20), false))
-        }
-    }
-
-    it should "reject the other queue's window and reserved window addresses" in {
-        withQueue(Gemm) { d =>
-            d.cycle(Some(d.offer(0 -> qwr1(Gemm, 0x310, 5))))
+            d.pollIntervalIn = BigInt(3)
+            d.pollTimeoutIn = BigInt(20)
+            d.cycle(Some(d.offer(0 -> pollEq(Gemm, 0x1000, 0x5a5a))))
             d.cycle()
-            d.wrErrs shouldBe 1
-            d.pollInterval shouldBe BigInt(8)
+            d.cycle()
+            d.memReqs.size shouldBe 1
+            d.rdDataNext = Some(BigInt(1))
+            d.cycle()
+            // 间隔 3：失配后等满 3 拍再重读。
+            for (_ <- 0 until 3) d.cycle()
+            d.memReqs.size shouldBe 1
+            d.cycle()
+            d.memReqs.size shouldBe 2
+            d.rdDataNext = Some(BigInt(0x5a5a))
+            d.cycle()
             d.drain()
-            // 循环参数段与保留段在 Q-6 落地前一律拒绝，不转发给设备。
-            Vector(0x310, 0x320, 0x3ff).foreach { a =>
-                d.cycle(Some(d.offer(0 -> qrd(Gemm, a))))
-                d.drain()
-            }
-            d.resps shouldBe Vector.fill(3)((BigInt(0), true))
-            d.forwarded shouldBe empty
+            d.consumed shouldBe Vector(pollEq(Gemm, 0x1000, 0x5a5a))
         }
     }
 
-    it should "answer a window read only after the device side has drained" in {
+    it should "report whether the device side still has reads outstanding" in {
         withQueue(Dma) { d =>
-            d.cycle(Some(d.offer(0 -> qwr1(Dma, 0x310, 6), 1 -> qrd(Dma, 0x10),
-                2 -> qrd(Dma, 0x310))))
-            d.cycle()   // 窗口写：POLL_INTERVAL <- 6
-            d.cycle()   // 转发设备读 0x10，devPending <- 1
-            // 设备读还没应答：窗口读必须等它，否则响应会超车。
-            for (_ <- 0 until 4) d.cycle()
-            d.resps shouldBe empty
+            d.cycle(Some(d.offer(0 -> qrd(Dma, 0x10), 1 -> qrd(Dma, 0x14))))
+            d.cycle()
+            d.devOutstanding shouldBe 2
             d.devRespNext = Some((BigInt(0x77), false))
             d.cycle()
-            d.drain()
-            d.resps shouldBe Vector((BigInt(0x77), false), (BigInt(6), false))
+            d.devOutstanding shouldBe 1
+            d.devRespNext = Some((BigInt(0x78), false))
+            d.cycle()
+            d.devOutstanding shouldBe 0
+            d.resps shouldBe Vector((BigInt(0x77), false), (BigInt(0x78), false))
         }
     }
 
     it should "abort POLL_EQ on timeout but wait for the outstanding READ" in {
         withQueue(Gemm) { d =>
-            d.cycle(Some(d.offer(0 -> qwr1(Gemm, 0x301, 4))))
-            d.drain()
+            d.pollTimeoutIn = BigInt(4)
             d.cycle(Some(d.offer(0 -> pollEq(Gemm, 0x1000, 0x5a5a),
                 1 -> signalEvent(Gemm, 1, 0x1))))
             d.cycle()
@@ -484,8 +450,7 @@ class QueenEndpointSyncSpec extends AnyFlatSpec with Matchers with ChiselSim {
 
     it should "abort immediately when the timeout expires with no READ outstanding" in {
         withQueue(Gemm) { d =>
-            d.cycle(Some(d.offer(0 -> qwr1(Gemm, 0x301, 6))))
-            d.drain()
+            d.pollTimeoutIn = BigInt(6)
             d.cycle(Some(d.offer(0 -> pollEq(Gemm, 0x1000, 0x5a5a))))
             d.cycle()
             d.cycle()
@@ -604,9 +569,9 @@ class QueenEndpointSyncSpec extends AnyFlatSpec with Matchers with ChiselSim {
                             case 1 => signalTimeline(Gemm, rng.nextInt(8), rng.nextInt(1 << 20),
                                 rng.nextBoolean())
                             case 2 => qwr1(Gemm, rng.nextInt(4), rng.nextInt(1 << 20))
-                            case 3 => qwr1(Gemm, 0x300 + rng.nextInt(4), rng.nextInt(16))
-                            case 4 => qrd(Gemm, 0x300 + rng.nextInt(4), rng.nextInt(32))
-                            case 5 => qrd(Gemm, rng.nextInt(0x40), rng.nextInt(32))
+                            case 3 => qwr1(Gemm, rng.nextInt(0x40), rng.nextInt(16))
+                            case 4 => qrd(Gemm, rng.nextInt(0x40), rng.nextInt(32))
+                            case 5 => qrd(Gemm, rng.nextInt(0x300), rng.nextInt(32))
                             case 6 => run(Gemm, rng.nextInt(1 << 20))
                             case 7 => pollEq(Gemm, 0x1000 + 4 * rng.nextInt(8),
                                 BigInt(rng.nextInt(4)))
