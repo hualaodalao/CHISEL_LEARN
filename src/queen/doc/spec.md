@@ -1,6 +1,6 @@
 # Queen 硬件规格
 
-文档版本：`v12.0.0`
+文档版本：`v12.0.1`
 
 修订日期：`2026-12-11`
 
@@ -20,6 +20,7 @@
 
 | 版本号 | 日期 | 修改内容 | 相关 Feature ID |
 |---|---|---|---|
+| v12.0.1 | 2026-12-11 | **文案纠正，不改功能契约**。§14.1 三行设备侧结论按当前 RTL 更正：`WorkerBee`/`ForagerBee` 顶层均已直接例化 `QueenDsaRegIf` + `QueenDsaCompletion`，hwSignal/traceTag/`swTag`/completion/`deviceIdle`/flush 握手齐全，`cmd.ready = Mux(hasRun, startReady, Mux(hasRd, resp.ready, true.B))` 已满足 13.6（纯写恒可收、写不占 resp）；旧 `WorkerBeeRegIf`/`FbRegIf` 的 `acceptBatch` 反压与 START 回 err 问题已消失，真正的缺口改为「`QueenTop` 未例化真实设备」。「出口读口常开」改为按内存队列口径描述（`reqPtr =/= cwptr` 且有余量就发 `AR`，不按下游需求门控）。§14.2 不支持项相应改为顶层集成；polling/atomic 物理地址空间归属按 2026-12-11 裁定改为**由 SoC 集成定义、不属于 Queen 交付范围**。顶层交付范围补上循环控制器、六类 fault | QN-F012、QN-F013、QN-F026、QN-F038 |
 | v12.0.0 | 2026-12-11 | **新增循环控制器 `QueenLoopReplay`（不兼容的寄存器变更）**。每条 GEMM/DMA 队列在队列读侧与 `QueenEndpointSync` 之间新增一级循环控制器，接管本队列 `0x300+0x40q` 循环块内的 `QWR1`/`QRD`：块内访问就地生效或由 Queen 应答、不转发给设备，另一条队列的块与 `0x380..0x3FF` 保留段写报 `wrErr`（fault kind=1）、读回 `err=1`。循环块寄存器 `LOOP_ITER`(RW)/`LOOP_START`(WO)/`LOOP_NSTEP`(RW)/`LOOP_NRAW`(RW)/`LOOP_LEFT`(RO)/`LOOP_ADDR[k]`(RW,10 bit)/`LOOP_STEP[k]`(RW)/`LOOP_RAW_INST|RS1|RS2[j]`(RW)，`k < loopParticipants`、`j < 4`，**全部不随 flush 复位**。写 `LOOP_START` 且校验通过后按 `LOOP_ITER` 轮重复「读回 → 写回（设备值 + `LOOP_STEP[k]`）→ 注入 `LOOP_NRAW` 个原始槽」三相；执行态期间到达的设备读应答归循环、其余时间归指令流，`LOOP_START` 等本队列设备侧在途读清空才生效。原始槽只接受 `QCTRL`（funct3=3、cmd ∈ {0,1,2,3,4,5,6,8,9}、bit25 仅 cmd=4 可为 1、endpoint 等于本队列号），注入后走与指令流相同的后续通路：`POLL_EQ`/`ATOMIC_RMW`/`SIGNAL_*` 由端点同步执行点消费、`RUN` 每轮下发一次。**新增 fault kind=6**（循环控制器，endpoint 恒为发起循环的队列号；code 0=`LOOP_ITER` 未配置或写 0、1=`LOOP_ADDR[k] >= 0x300`、2=保留偏移、3=`LOOP_START` 校验失败、4=原始槽指令字非法、6=设备读回 `err=1`），同拍优先级排在 wrErr 之后、内存错误之前。**poll 配置搬回 SCHED**：`POLL_INTERVAL`/`POLL_TIMEOUT` 从队列侧窗口 `0x300+0x10q` 迁到 SCHED `0x02..0x05`，`0x300..0x3FF` 整体让给循环块。**SCHED `0x7A..0x7D` 落地**：`LOOP_STATE`(RO)/`LOOP_LEFT_GEMM`(RO)/`LOOP_LEFT_DMA`(RO)/`LOOP_ABORT`(WO)。新增编译期参数 `loopParticipants`（默认 4，`require(1..16)` 且 `<= qrdDepth`）。`QueenEndpointSync` 端口随之变化：删除 `wrErr`，新增 `devPending`(输出)、`pollInterval`/`pollTimeout`(输入) | QN-F021、QN-F025、QN-F032、QN-F037、QN-F038 |
 | v11.0.0 | 2026-12-10 | **内存队列的项由 64 字节定长整包改为 32 字节的打包后队列包（不兼容的内部格式变更，软件可见的基址对齐与容量单位随之改变）**。`QueenCmdQueueMem` 写侧新增 256 bit 打包累加器：命中该端点的 lane 被拆成 **80 bit（双操作数）/ 48 bit（单操作数或仅 rd）** 两种定宽槽，凑进 240 bit 载荷，一包最多 5 个槽；16 bit 包头里 bit `2k` = 槽 k 有效、bit `2k+1` = 槽 k 类型，`k = 0..4`，bit `[15:10]` 恒 0，有效位必须构成前缀。**封口条件**：凑满、下一槽放不下、`cnt == 5`、剩余不足 48 bit、槽是 `RUN` 或 `QRD`（当拍立即封口），或等满新增 SCHED 寄存器 **`0x79 Q_PACK_TIMEOUT`**（RW，8 bit，**两条队列共用**，复位 8，**0 = 不等待**；配置类寄存器，不随 flush 复位）。`2×type1 + 2×type2`（256 bit）放不下必须拆包，属已接受的密度损失。**容量单位由「项」改为「包」**：`cmdRingDepth` 默认 16 → **32**（保持 1 KB），基址对齐由 64 字节放宽到 **32 字节**（`cfgErr` 判据 `base(4,0)`、`span = cap << 5`），最坏批次下 `Q_CAP_*` 至少要 `instructionLanes + 2`。**读侧新增 outstanding**：新增 `QueenConfig.queueReadOutstanding`（默认 8，`require(1..64)`）与 `queueWriteInflight`（默认 2，`require(1..16)`）；指针分离为 `reqPtr`/`rptr`/`cwptr`，读包缓冲深度 = `queueReadOutstanding`；解析器把槽按序重组成**前缀有效的 4-lane 组**，组不跨包，**下游看到的 lane 位置不再等于 CPU 发出时的 lane 编号**（只保证组内与组间的相对顺序）。`QueenMemArbiter` 的 `rOrder` 深度 2 → `2 × queueReadOutstanding`、`bOrder` 4 → `2 × queueWriteInflight`、`awOrder` → `memInflightDepth + 2 × queueWriteInflight`。`0x78 Q_OSTATE` 由 `{empty, wrOutstanding}`（3 bit）改为 `{rdOutstanding, wrOutstanding, empty}`（位宽 `cfg.qStateWidth`，默认 7）；`0x79` 被 `Q_PACK_TIMEOUT` 占用后 DMA 队列的状态读不到了（`0x78` 恒给 GEMM）。**前端合法性改为只取决于这批命令本身**：openGroup 的折叠不再依赖本拍是否 fire，资源反压整批延后时排在开组写后面的 `RUN` 不会再被误报成空组 trap | QN-F002、QN-F003、QN-F004、QN-F006、QN-F032、QN-P001、QN-P002 |
 | v10.0.0 | 2026-12-09 | **`POLL_EQ`/`ATOMIC_RMW`/`SIGNAL_*` 的执行点从 SCHED 搬到各端点队列（不兼容的 ISA 与寄存器变更）**。新增 `QueenEndpointSync`（GEMM/DMA 各一个，接在队列读侧与 `QueenEndpointCtrl` **之间**）：每端点一套 poll 状态机与超时中止、`ATOMIC_RMW` 发出即放行、`SIGNAL_EVENT`/`SIGNAL_TIMELINE` 按本队列程序序执行。**endpoint 合法性放开**：`POLL_EQ`(cmd 6)/`ATOMIC_RMW`(cmd 8) 只允许 GEMM/DMA，`SIGNAL_TIMELINE`(3)/`SIGNAL_EVENT`(4) 允许 GEMM/DMA/SCHED（原来这四条都必须是 SCHED）；`RUN`/`FENCE` 仍 GEMM/DMA 专属，`WAIT_*` 仍不可发 SCHED。**`POLL_EQ` 只阻塞本队列队头**，另一条队列照常执行；SCHED 通路的 fault 清除写不再被任何队列里未完成的 `POLL_EQ` 挡住。**删除 SCHED `0x02 POLL_INTERVAL` / `0x03 POLL_TIMEOUT`**（读回 `err=1/data=0`，写报 `wrErr`），改为每条队列自己的 Queen 内部窗口 **`0x300..0x3FF`**：`0x300+0x10q` = `POLL_INTERVAL`（RW，复位 8，写 0 非法）、`0x301+0x10q` = `POLL_TIMEOUT`（RW，复位 0=禁用），q=0 GEMM / 1 DMA；`0x320..0x36F` 预留给循环参数、`0x370..0x3FF` 保留。窗口地址的 `QWR1`/`QRD` 在队列读侧被 Queen 拦截，**不转发给设备**：`QWR1` 只接受本队列的窗口地址，`QRD` 由 Queen 直接应答，且必须等该端点已转发给设备的 QRD 全部应答后才应答（保序）。两条队列的 poll/atomic 经 `RRArbiter` 共用**一个** `QueenMemMaster`，用 `pollOwner` 在途 FIFO 把 `rdData`/`err` 路由回发起端点。`QueenSyncState.io.sw` 由 1 路改为 3 路（GEMM/DMA/SCHED），同拍多路显式赋值同一条 timeline 时抑制该次赋值并报 kind=2。**kind=3 fault 的 endpoint 由固定 3 改为实际端点**（0=GEMM、1=DMA），kind=2 仍属 SCHED | QN-F006、QN-F018、QN-F019、QN-F021、QN-F022、QN-F023、QN-F025、QN-F026、QN-F032、QN-F037 |
@@ -114,7 +115,7 @@ Queen 处在 Scalar Core decoder 与 GEMM、DMA 两个 DSA 之间，承担三件
 
 VPU 不属于 Queen 的调度范围。目标为 VPU 的配置、RUN、WAIT 和 TRACE 指令由 Scalar Core decoder 直接送入 VPU 前端；Queen 不建立 VPU 命令队列，也没有到 VPU 的命令输出接口，`endpoint=2'b10` 误路由进来一律报 trap。Queen 与 VPU 之间只有 `vpuCompletion` 输入（已实现，与 GEMM/DMA 同权进 sync 与 fault）与同步资源查询（仍 TBD，只保留契约）。
 
-当前交付的 RTL 覆盖第 1、2 条全部，以及第 3 条中除 trace 记录流下游与 VPU 同步查询外的全部内容；真实设备侧的命令映射与 completion 生成由设备按本规格自行对齐。
+当前交付的 RTL 覆盖第 1、2 条全部，以及第 3 条中除 trace 记录流下游与 VPU 同步查询外的全部内容；真实设备侧的命令映射与 completion 生成由设备按本规格自行对齐（`WorkerBee`/`ForagerBee` 已对齐，`QueenTop` 尚未例化真实设备）。
 
 ### 2.2 系统边界
 
@@ -972,11 +973,11 @@ cycle 1: rs1(0).valid=1, rs2(0).valid=1 → 该 lane 拆成 80 bit 槽进 GEMM �
 | adapter 只支持 QWR/QRD/RUN | `FENCE/WAIT/TRACE` 由端点控制器在 adapter 之前消费，`POLL_EQ/ATOMIC_RMW/SIGNAL_*` 由端点同步执行点消费、`FLUSH` 由 SCHED 控制器消费；其它编码到达 adapter 会停等并触发仿真断言 | 上游不得把 `FLUSH` 送到 GEMM/DMA 端点（前端已按 endpoint 规则报非法） | 5.5、5.6 |
 | 每个 RUN 多占一个 beat | `QCTRL`/`QRD` 独占 beat，`[W,W,W,RUN]` 需 2 拍而非 1 拍 | 换来单一 ready 与设备侧免处理同 beat 快照；写与启动分离是有意取舍 | 5.5、接口 5.2 |
 | 无 trace 管理 | `TRACE_TAG` 已在派发口吐出记录、completion 的 `swTag/hwTag` 已原样回到 Queen，但两者都不消费：记录流下游协议、格式与存储都未定；Queen 不做任务回收，也不维护 tag→sequence 映射 | 需要命令级归因时只能看波形或设备侧 trace；trace 管理落地前不得假设 Queen 会归档 | 5.6、接口 5.4、6.2 |
-| DMA 设备侧契约未对齐 | 现有 `FbRegIf` 的 START 在 credit 不足/队满时回 err 而非反压，写也占 resp 通道且 `cmd.ready` 取 `resp.ready`（写被读反压），无 completion 流外露、无信号目标寄存器、无 `swTag` 通路；其双 bank 不继承旧值，要求每条命令全量配置 | 设备侧按接口文档第 13/14 章补齐或改用 `QueenDsaRegIf` 前 DMA 端到端不可用；软件对 DMA 须全量配置 | 接口 13、14 |
-| 出口读口常开 | GEMM/DMA 的 FIFO 每拍都发读（地址前瞻），读使能无法门控，动态功耗高于门控读的实现；换来零额外出口寄存与 N+2 的出口延迟。下游必须能消费整包，否则出口停住并反压入口 | 下游需具备整包接收能力；功耗敏感场景需评估常开读口的代价 | 5.2、A.1.1、A.1.2 |
-| GEMM 真实设备尚未接入 | 配置与完成通路已用 `QueenDsaRegIf` + 假 DSA 整条闭环验证，但 `WorkerBeeRegIf` 未迁移：缺 hwSignal 寄存器与回传、缺 `swTag`，且 `QueenNativeCmd` 到 `WorkerBeeCmd` 的映射、上下文采样与 completion 生成尚无 RTL | 接真实 WorkerBee 前 GEMM 执行端到端不可用；`cfgCredit` 需作为 `RUN` beat 的 ready 来源，写必须脱离 resp 反压，并须在 `start` 当拍采样上下文 | 5.6、接口 13、14 |
-| GEMM 设备侧 ready 违反 13.6 | `WorkerBeeRegIf` 的 `cmd.ready` 含 `acceptBatch = !readPending && !respPending`，任何未取走的回执（含写回执）会反压包括 `WRITE` 在内的所有命令；且写也占 resp 通道 | 契约要求纯写 beat 的 ready 恒 1、写不占 resp；设备侧需拆开或改用 `QueenDsaRegIf`，否则读响应阻塞会连带停住配置写 | 接口 13.6、14 |
-| 顶层到恢复闭环为止 | `QueenTop` 已含端点同步执行点、端点控制器、SCHED 同步执行与寄存器前端、completion 接收（含 VPU）、五源同步资源、五类 fault、多层 idle、QRD 在途表/顺序写回、polling/atomic 内存主接口与 flush 恢复；仍不含 trace 管理与真实设备侧命令映射 | 端到端可观测到 `RUN→completion→event→WAIT 解阻塞`、`QRD→asyncRd` 与 `flush→dummy 写回→状态清零`；软件可读写同步状态与 fault 记录 | 4.1、6.2 |
+| DMA 设备侧契约已对齐，顶层未例化 | `ForagerBee` 顶层已直接例化 `QueenDsaRegIf`（`numCfg = 0x23`）与 `QueenDsaCompletion`：单一 ready、写不占 resp、`wrErr` pulse、公共契约区 hwSignal/traceTag 齐全；多引擎 done 可乱序，按 `FbCmd.tag` 取槽随 completion 回传。剩下的缺口是 `QueenTop` 没有例化真实设备 | 接真实 ForagerBee 只需顶层接线；其双 bank 不继承旧值，软件对 DMA 仍须全量配置 | 接口 13、14 |
+| 取指不按下游需求门控 | 读侧只要 `reqPtr =/= cwptr` 且在途读余量够就发 `AR`，不等下游 ready；已提交的包会被持续取回，直到取完或包缓冲满。换来取指与执行重叠、低延迟，代价是下游停顿时仍占用内存带宽 | 下游需具备整包接收能力；对内存带宽敏感的场景需评估这段取指流量 | 5.2、A.1.1、A.1.2 |
+| GEMM 设备侧契约已对齐，顶层未例化 | `WorkerBee` 顶层已直接例化 `QueenDsaRegIf`（`numCfg = 12`、`numStatus = 2`、`intrWidth = 8`），公共契约区 hwSignal(`0x80/0x81`)/traceTag(`0xA0`) 与 `startSwTag`/`hwSignal` 组合输出齐全，`start` 当拍采样上下文并随 completion 原样带回，`deviceIdle`/`flushReq`/`flushAck` 齐全。`QueenTop` 的设备口仍是抽象 native 命令口，没有例化真实 WorkerBee | 接真实 WorkerBee 只需顶层接线；`QueenTop` 的闭环验证仍用假 DSA | 5.6、接口 13、14 |
+| 设备侧 ready 已符合 13.6 | 两个设备都改用 `QueenDsaRegIf`，其 `cmd.ready = Mux(hasRun, startReady, Mux(hasRd, resp.ready, true.B))`：纯写 beat 恒可收、写不占 resp，读响应阻塞不再连带停住配置写 | 无需设备侧再拆通道；旧 `WorkerBeeRegIf`/`FbRegIf` 的 `acceptBatch` 反压问题已随之消失 | 接口 13.6、14 |
+| 顶层到恢复闭环为止 | `QueenTop` 已含端点同步执行点、端点控制器、SCHED 同步执行与寄存器前端、completion 接收（含 VPU）、循环控制器、五源同步资源、六类 fault、多层 idle、QRD 在途表/顺序写回、polling/atomic 内存主接口与 flush 恢复；仍不含 trace 管理，也未例化真实设备（设备侧契约已对齐，见上两行） | 端到端可观测到 `RUN→completion→event→WAIT 解阻塞`、`QRD→asyncRd` 与 `flush→dummy 写回→状态清零`；软件可读写同步状态与 fault 记录 | 4.1、6.2 |
 | `0x300..0x3FF` 由 Queen 循环块占用 | 该地址段的 `QWR1`/`QRD` 在队列读侧被 `QueenLoopReplay` 拦截、不转发给设备；设备若自己占用该段，循环块访问与设备访问会指向不同语义 | 设备侧寄存器排布不得使用 `0x300..0x3FF`；软件写该段时按 8.3.2 的循环块语义理解 | 8.3.2、6.4 |
 | 循环块地址必须落在设备寄存器区 | `LOOP_ADDR[k]` 只接受 `< 0x300`；写 `>= 0x300` 报 kind=6/code 1 且该项不生效 | 软件配置的步进寄存器必须是设备真正实现的寄存器 | 8.3.2 |
 | 循环写回依赖设备写读可见性 | 第 i 轮写回值 = 第 i 轮轮首设备值 + `LOOP_STEP[k]`；若设备对同一端点上后发的 `READ` 看不到先发的 `WRITE`，写回会用上一轮的值 | 设备必须保证同一端点上先接受的写 beat 对后接受的 `READ` beat 可见 | 8.3.2、接口 15.1 |
@@ -990,7 +991,7 @@ cycle 1: rs1(0).valid=1, rs2(0).valid=1 → 该 lane 拆成 80 bit 槽进 GEMM �
 
 不支持或未实现：
 
-- GEMM/DMA 设备侧命令映射与 completion 生成（QN-F012/F013 的设备侧部分）。
+- 顶层例化真实设备。`WorkerBee`/`ForagerBee` 的设备侧契约已对齐（各自顶层直接例化 `QueenDsaRegIf` + `QueenDsaCompletion`），但 `QueenTop` 尚未把它们接进来，闭环验证仍用假 DSA。
 - VPU 同步查询（QN-F023 的 VPU 部分）、trace 记录流下游（QN-F020 的存储与格式部分）——两者均裁定为 **TBD，只保留契约与接口位置，不实现**。VPU completion 与派发口 trace 记录出口已实现（QN-F034/F035）。
 - 投机接收。V2 不支持；引入需要 epoch/kill token。
 
@@ -999,7 +1000,7 @@ cycle 1: rs1(0).valid=1, rs2(0).valid=1 → 该 lane 拆成 80 bit 槽进 GEMM �
 - 多 Score 越权检测（`SRC_ALLOW` / fault kind=5 code 2）：**远期规划**，待 Queen 需要支持多 core 接入时与 Score 侧一并设计；当前 `Q_CAP_* = 0` 只有「不准入」语义，`numSources`/`QueenIssue.source` 均不存在。
 - 硬件信号在 completion 与强 idle 之间的可见性口径：当前按 completion 定义，若 DSA 的 completion 不保证写可见，需要改成 idle 触发。
 - trace 记录流的协议、格式与 Queen 侧存储组织。
-- polling/atomic 的物理地址空间归属（总线错误编码已定为 kind=3/code=0，超时为 code=2）。
+- polling/atomic 的物理地址空间归属：**由 SoC 集成定义，不属于 Queen 交付范围**（2026-12-11 裁定）。地址译码与窗口划分、哪些区间满足「平台保证原子性且由 Scheduler 独占」都由集成方给出；Queen 只负责 32-bit、4-byte 对齐与错误编码（kind=3/code=0 总线错误、1 未对齐、2 超时），不区分「地址不存在」与「从机报错」。
 - 各设备私有配置寄存器排布、credit 初值与归还点（公共契约区地址已由 Queen 规定，见接口文档第 13 章）。设备侧按本规格自行对齐，不属于 Queen 的交付范围。
 
 ## 附录：补充资料
